@@ -1,0 +1,19 @@
+"""硬约束筛选层。"""
+
+from src.mpnn.feasibility.mask import (
+    REASON_ENERGY_INSUFFICIENT,
+    REASON_PAYLOAD_EXCEEDED,
+    REASON_RANGE_EXCEEDED,
+    REASON_STATUS_UNAVAILABLE,
+    REASON_TIME_LIMIT_EXCEEDED,
+    FeasibilityMasker,
+)
+
+__all__ = [
+    "REASON_ENERGY_INSUFFICIENT",
+    "REASON_PAYLOAD_EXCEEDED",
+    "REASON_RANGE_EXCEEDED",
+    "REASON_STATUS_UNAVAILABLE",
+    "REASON_TIME_LIMIT_EXCEEDED",
+    "FeasibilityMasker",
+]

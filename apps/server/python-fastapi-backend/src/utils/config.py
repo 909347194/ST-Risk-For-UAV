@@ -26,6 +26,8 @@ class Settings(BaseSettings):
 
     # 适配评估
     min_battery_reserve: float = 0.2  # 至少保留 20% 电量
+    # 默认评估引擎：mpnn（成本感知适配性）| rule（原规则法，保留用于对照）
+    adaptability_engine: str = "mpnn"
 
     model_config = {"env_prefix": "UAV_", "env_file": ".env", "extra": "ignore"}
 

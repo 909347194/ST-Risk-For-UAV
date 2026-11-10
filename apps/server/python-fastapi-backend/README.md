@@ -205,8 +205,12 @@ src/
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/adaptability/evaluate` | 单架 UAV 适配评估 |
+| POST | `/adaptability/evaluate` | 单架 UAV 适配评估（默认成本感知 MPNN 引擎，`engine=rule` 可切回规则法） |
 | POST | `/adaptability/batch` | 批量适配评估 |
+
+请求体兼容两种形态：Node 现用的 `{uavId, taskId}`，以及推荐的 `{uav, task}` 完整对象。
+响应顶层直接给出 `adaptable / score / reasons`（与 Node `AdaptabilityResponse` 对齐），
+同时保留旧 `result` 结构。
 
 ### ③ 飞行风险评估 (`/risk`)
 
@@ -218,7 +222,7 @@ src/
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/tasks/allocate` | 任务分配（支持多算法） |
+| POST | `/tasks/allocate` | 任务分配（`hungarian` / `auction` / `mpnn_hungarian` / `mpnn_greedy`） |
 
 ### ⑤ 航线规划 (`/paths`)
 
@@ -235,6 +239,17 @@ src/
 | GET | `/monitoring/overview` | 监控总览 |
 | GET | `/monitoring/{uav_id}/track` | 获取飞行轨迹 |
 | GET | `/monitoring/alerts` | 获取告警列表 |
+
+### ⑦ MPNN 适配性评估 (`/mpnn`)
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/mpnn/score-matrix` | 返回 (n,m) 适配度 / 净效益 / 可行掩码 + 推荐分配 |
+| GET | `/mpnn/model` | 引擎自检（跑的是 heuristic 还是加载了 checkpoint） |
+| POST | `/mpnn/cache/reset` | 热更新 checkpoint 后丢弃进程内引擎缓存 |
+
+实现说明见 [`src/mpnn/README.md`](src/mpnn/README.md)。不装 torch 也能用：
+默认 `heuristic` 引擎是同一目标函数下的确定性基线，可用于联调与对照实验。
 
 ## ORM 模型
 
