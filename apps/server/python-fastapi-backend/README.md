@@ -429,6 +429,69 @@ Python 侧参数是 snake_case（`model_id` / `flight_altitude` / `radius_scale`
 航线剖面（建筑按是否高于飞行高度分色，红线为规划结果）：
 `docs/figures/lhasa_airspace_route.png`
 
+## POI 地名库（自然语言 → 坐标）
+
+自然语言里的「去色拉寺巡检」不能凭空给坐标 —— `pois` 表是全系统唯一的地名→坐标出处。
+数据由灌库脚本写入，运行期只读。
+
+> **同样没有 HTTP 接口。** 查询发生在 Node 侧
+> （`node-backend/src/modules/nl-intent/repositories/poi.repo.ts`）：
+> 按 `name_norm` 全等 → `aliases` 别名 → 互相包含 三档匹配，命中后用
+> `ST_Transform(…,32646)` 减原点算局部米制，算法只吃那套 x/y。
+
+| 表 | 内容 | 谁来写 |
+|----|------|--------|
+| `pois` | 拉萨地名：正式名、归一化名、别名、类别、WGS84 经纬度、PointZ | 灌库脚本 |
+
+### 灌库
+
+```bash
+python scripts/seed_pois_lhasa.py            # 幂等：先清空再写
+python scripts/seed_pois_lhasa.py --dry-run  # 只统计不写库，看覆盖度抽查
+```
+
+数据源都在本机：
+
+| 来源 | 内容 |
+|------|------|
+| `D:/西藏/planet_89.753,29.246_92.610,31.044-geopackage/*.gpkg` | OSM points（1415 个命名点）+ multipolygons（504 个命名面）。地标几乎都是面，取外环面积质心，所以布达拉宫/大昭寺/罗布林卡都能落上 |
+| `D:/西藏/_work/baidu_poi.csv` | 374 条百度 POI（已 GCJ-02 → WGS84），补 OSM 缺的酒店/学校/医院/政府 |
+
+当前 **1687 条**。脚本会打印 `布达拉宫 / 大昭寺 / 罗布林卡 / 色拉寺 / 哲蚌寺 / 八廓街` 的命中情况，
+`✓` 精确命中、`~` 只能模糊命中、`✗` 未收录。
+
+### 命名归一（两侧必须一致）
+
+```
+norm(name) = NFKC → 小写 → 只保留 [0-9a-z 中文]
+core(name) = 第一个括号之前的部分，再 norm
+```
+
+`scripts/seed_pois_lhasa.py:norm()` 与 Node 的 `poi.repo.ts:normPlace()` 是同一套规则：
+改一侧必须改另一侧，否则 Node 拿自己算的 key 去查库里另一套 `name_norm`，永远查不中。
+
+## 无人机机队（拉萨 10 架）
+
+自然语言的「派两架无人机去大昭寺」需要真实候选池，`uavs` 表就是它。
+脚本按 10 个拉萨城区停放点写入（布达拉宫广场、八廓街、罗布林卡、色拉寺、哲蚌寺、
+拉萨站、柳梧新区、纳金东路、堆龙德庆、北郊娘热路），机型覆盖 2.5~8 kg 载荷、
+480~1500 Wh 电池。
+
+```bash
+python scripts/seed_uavs_lhasa.py              # 幂等 upsert（按 id）
+python scripts/seed_uavs_lhasa.py --dry-run    # 只看选址，不写库
+python scripts/seed_uavs_lhasa.py --status in_flight   # 换状态
+```
+
+两个必须知道的口径：
+
+- **`uavs.position` 存的是局部米制，不是经纬度。** 列声明是 `geometry(PointZ,4326)`
+  但全系统算法吃平面米制（与 `airspace_*` 同源，原点 91.13E/29.65N）；Node 的
+  `resource.repo.ts` 直接取 `ST_X/ST_Y` 原样透传。脚本用
+  `ST_Transform(…,32646) - 原点` 换算后写入，别手工塞经纬度。
+- **停放点不能落在建筑里。** 脚本用空域模型的保守圆覆盖做净空检查，
+  落在建筑轮廓内的点按 5→80 m 螺旋搜索最近的空地（实测 10 个点有 2 个被外移）。
+
 ## ORM 模型
 
 

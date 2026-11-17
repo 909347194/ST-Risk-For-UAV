@@ -5,3 +5,5 @@ scripts/*
 !scripts/build_airspace_lhasa.py
 !scripts/e2e_airspace_plan.py
 !scripts/e2e_nl_allocate.py
+!scripts/seed_pois_lhasa.py
+!scripts/seed_uavs_lhasa.py

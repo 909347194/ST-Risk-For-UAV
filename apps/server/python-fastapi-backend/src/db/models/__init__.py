@@ -18,6 +18,7 @@ from src.db.models.airspace import (
     AirspaceCellModel,
     AirspaceCircleModel,
 )
+from src.db.models.poi import PoiModel
 
 __all__ = [
     "UAVModel",
@@ -34,4 +35,5 @@ __all__ = [
     "AirspaceObstacleModel",
     "AirspaceCellModel",
     "AirspaceCircleModel",
+    "PoiModel",
 ]
