@@ -69,3 +69,15 @@ def get_result_repository(name: str):
     if name not in mapping:
         raise ValueError(f"未知的结果仓储: {name!r}，可选 {sorted(mapping)}")
     return mapping[name](_session_factory())
+
+
+def get_airspace_repository():
+    """空域模型仓储 —— 只有库里有模型，memory 模式返回 None
+
+    调用方（空域端点）据此返回 503 并说明原因，而不是给出空列表
+    让人误以为"模型不存在"。
+    """
+    if get_settings().repository_backend != "db":
+        return None
+    from src.repositories.db import AirspaceDbRepository
+    return AirspaceDbRepository(_session_factory())

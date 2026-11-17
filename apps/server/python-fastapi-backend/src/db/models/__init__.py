@@ -12,6 +12,12 @@ from src.db.models.adaptability import AdaptabilityResultModel
 from src.db.models.risk_record import RiskRecordModel
 from src.db.models.path_plan import PathPlanModel
 from src.db.models.monitoring import FlightSnapshotModel, FlightAlertModel
+from src.db.models.airspace import (
+    AirspaceModelModel,
+    AirspaceObstacleModel,
+    AirspaceCellModel,
+    AirspaceCircleModel,
+)
 
 __all__ = [
     "UAVModel",
@@ -24,4 +30,8 @@ __all__ = [
     "PathPlanModel",
     "FlightSnapshotModel",
     "FlightAlertModel",
+    "AirspaceModelModel",
+    "AirspaceObstacleModel",
+    "AirspaceCellModel",
+    "AirspaceCircleModel",
 ]

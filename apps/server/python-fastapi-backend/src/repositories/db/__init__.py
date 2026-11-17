@@ -6,6 +6,7 @@ from src.repositories.db.record_repo import (AdaptabilityDbRepository,
                                              PathPlanDbRepository,
                                              RiskRecordDbRepository)
 from src.repositories.db.uav_repo import UAVDbRepository
+from src.repositories.db.airspace_repo import AirspaceDbRepository
 
 __all__ = [
     "UAVDbRepository",
@@ -14,4 +15,5 @@ __all__ = [
     "AdaptabilityDbRepository",
     "RiskRecordDbRepository",
     "PathPlanDbRepository",
+    "AirspaceDbRepository",
 ]
