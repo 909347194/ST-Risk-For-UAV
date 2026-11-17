@@ -134,6 +134,29 @@ src/
         │   └── agent-task.dto.ts      #   Zod 校验
         └── repositories/
             └── agent.repo.ts
+
+    └── airspace/                     # 空域模型 + 规划编排
+        ├── airspace.module.ts
+        ├── airspace.controller.ts     #   GET /airspace/models · POST /airspace/plan
+        ├── airspace.service.ts        #   取障碍圆 → 调 Python → 航点回经纬度
+        ├── dto/
+        │   └── airspace-plan.dto.ts
+        └── repositories/
+            └── airspace.repo.ts       #   PostGIS 查询（ST_Transform / 空域表）
+
+    └── nl-intent/                    # 自然语言 → 分配报文
+        ├── nl-intent.module.ts
+        ├── nl-intent.controller.ts    #   POST /nl/parse · GET /nl/health
+        ├── nl-intent.service.ts       #   LLM 理解 → 读库拼装 → 可选代调 Python
+        ├── dto/
+        │   └── parse-request.dto.ts
+        ├── llm/
+        │   ├── prompt.ts              #   意图识别 system prompt
+        │   ├── scenario.tool.ts       #   emit_plan 工具 schema（TypeBox）
+        │   ├── pi-ai.factory.ts       #   provider/model 由 env 决定
+        │   └── esm.ts                 #   CJS 工程里加载 ESM-only 包
+        └── repositories/
+            └── resource.repo.ts       #   读 uavs / charging_stations
 ```
 
 ### 各层职责
@@ -412,3 +435,156 @@ import { UAV, UAVStatus, Task, TaskPriority } from '@st-risk/shared-ts';
 - jest, ts-jest
 - eslint, @eslint/js, typescript-eslint
 - typescript
+
+## 空域规划接口
+
+`airspace` 模块负责 **DB → Node → Python** 这条链路：Node 直接从 PostGIS 读空域模型
+与障碍圆，组装成 Python `/paths/plan` 的报文，再把返回的局部米制航点批量回填经纬度。
+投影换算全在 SQL 里做（`ST_Transform`），Node 侧不引 proj 库。
+
+> 分工：**空域建模结果只存在库里**。Node 这组接口是给前端展示与规划用的；
+> Python 端没有 `/airspace/*` 路由（它只通过 `/paths/plan` 的 `model_id` 读同一批表）。
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/airspace/models` | 列出空域模型（读 `airspace_models`） |
+| GET | `/airspace/models/:id` | 模型详情 |
+| GET | `/airspace/models/:id/clearance?lon=&lat=` | 单点净空（调库函数 `airspace_clearance_m`） |
+| POST | `/airspace/plan` | 用空域模型规划，返回带经纬度的航点 |
+
+### POST /airspace/plan
+
+```json
+{
+  "modelId": "lhasa_osm_v2",
+  "uavId": "uav-01",
+  "taskId": "task-001",
+  "start": { "lon": 91.1150, "lat": 29.6535, "alt": 8 },
+  "goal":  { "lon": 91.1370, "lat": 29.6480, "alt": 8 },
+  "flightAltitude": 8,
+  "gridResolution": 3,
+  "searchMargin": 150,
+  "radiusScale": 1.2
+}
+```
+
+`flightAltitude` 是高度切片：只有 `height_m >= flightAltitude` 的建筑算障碍，低于它的
+被飞越。返回体里 `obstacleCount` 是建筑栋数、`circleCount` 是障碍圆个数，航点带
+`x/y/z`（局部米制 + 巡航高度）与 `lon/lat`。
+
+### 四个实现细节
+
+1. **读障碍用 `airspace_obstacle_circles`，不是 `airspace_obstacles`**。一栋狭长建筑
+   用一个等面积圆覆盖不住，入库时已按足迹拆成保守圆；直接拿单圆出航线会擦到建筑角部。
+2. **`postgres` 是 CJS 包**，`import postgres from 'postgres'` 在
+   `allowSyntheticDefaultImports` 下能过类型检查，但运行时拿到 `undefined` —— 必须写
+   `import postgres = require('postgres')`。
+3. **`PythonBackendClient` 由 `@Global()` 的 `ClientsModule` 用工厂注入**。构造函数参数
+   是 TS interface（编译成 `Object`），直接 provide 类会让 Nest 试图注入 `Object` 而
+   启动失败。
+4. **`.env` 由 `src/config/load-env.ts` 在启动最前面加载**（零依赖，向上找
+   `.env`；已存在的环境变量优先）。`db/engine` 在模块加载时就读 `DATABASE_URL`，
+   放晚了会拿到默认值。
+
+联调自测：起好 Python、本服务后跑
+
+```bash
+cd ../python-fastapi-backend && python scripts/e2e_airspace_plan.py
+```
+
+## 自然语言解析接口
+
+`nl-intent` 负责 **中文指令 → Python `/tasks/allocate` 报文**。职责切得很硬：
+
+| 环节 | 谁做 | 产出 |
+|---|---|---|
+| 理解 | LLM（pi-ai 工具调用 `emit_plan`） | scenario 描述符 + 任务列表 + 字段证据 |
+| 拼装 | `NlIntentService` | 读库取 uavs/stations、推算法、坐标兜底、诊断告警 |
+| 求解 | Python `POST /tasks/allocate` | 分配结果（可选，`execute: true` 才调） |
+
+**LLM 不拼报文**。这样换后端契约只改 service，不用重新调 prompt —— prompt 只约束
+「哪些话对应哪个字段」，与服务间协议解耦。
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/nl/parse` | 自然语言 → 结构化报文（可代调 Python） |
+| GET | `/nl/health` | 当前 provider/model 与 key 是否就位 |
+
+### POST /nl/parse
+
+```json
+{
+  "instruction": "一架无人机依次巡检3个点，急的那两个先看",
+  "locations": [{"x": 100, "y": 0}, {"x": 300, "y": 150}],
+  "execute": true,
+  "algorithm": "cw"
+}
+```
+
+返回：
+
+```json
+{
+  "instruction": "...",
+  "model": "deepseek/deepseek-flash",
+  "scenario": { "access_mode": "multi", "return_mode": null, "...": "..." },
+  "tasks": [{ "id": "task-1", "name": "巡检点1", "position": {"x":100,"y":0,"z":0},
+              "priority": "urgent", "coordinateMissing": false }],
+  "request": { "uavs": [], "tasks": [], "stations": [], "algorithm": "cw",
+               "params": null, "energy_strategy": "none" },
+  "fields": { "access_mode": { "value": "multi", "evidence": ["3个点"] } },
+  "unsupported": false,
+  "unsupportedReason": null,
+  "warnings": [],
+  "allocation": { "allocations": [], "unassigned_tasks": [], "algorithm_used": "cw" }
+}
+```
+
+`request` 就是 **可直接 POST 给 Python `/api/v1/tasks/allocate` 的报文**（字段名
+snake_case，与 `AllocateRequest` 一一对应）。`allocation` 只在 `execute: true` 时出现。
+
+### 算法推导
+
+LLM 只判断「是不是一架飞多点、机型是否异构」，算法由 service 决定：
+
+| 场景 | 算法 |
+|------|------|
+| `heterogeneous: true`（机型/载重不一） | `de`（带 `pop_size/generations`） |
+| `access_mode: "multi"`（一机多点巡回） | `cw`（Clarke-Wright） |
+| 其余（一对一派遣） | `hungarian` |
+
+`algorithm` 字段可强制覆盖，此时 `warnings` 里会写明「按场景推导本应是 X」。
+
+### 坐标从哪来
+
+自然语言里通常没有坐标，优先级：**LLM 原句明确给出 > 请求体 `locations`（前端点图
+注入）> (0,0) 占位**。落到 (0,0) 时 `coordinateMissing: true` 且 `warnings` 明确
+说明「分配代价与航程不可信」—— 不静默当原点，否则多个任务会挤在一点、代价恒为 0。
+
+### 会告警但不阻断的情况
+
+- 指令说「2 架」但库里 idle 只有 1 架 → 按实际机数分配并告警
+- 提到充电但 `charging_stations` 表不存在/为空
+- `time_budget_ms`、`return_mode` 是统筹求解（Python `POST /paths/solve`）的维度，`/tasks/allocate` 不消费 → 明说已忽略
+- 识别到 0 个任务（闲聊）→ 空报文 + 告警，而不是假装成功
+
+### 配置
+
+```bash
+NL_AGENT_PROVIDER=deepseek          # 换 openai/anthropic/openrouter 同理
+NL_AGENT_MODEL=deepseek-flash
+NL_AGENT_TIMEOUT_MS=15000
+DEEPSEEK_API_KEY=sk-...             # 或 NL_AGENT_API_KEY / OPENAI_API_KEY
+```
+
+`pi-ai` 是 **ESM-only**，而本工程编译成 CommonJS，`tsc` 会把 `await import()` 降级成
+`require()` 从而抛 `ERR_PACKAGE_PATH_NOT_EXPORTED`。`llm/esm.ts` 用 `new Function`
+取回原生动态 import 绕开降级 —— 别改成普通 `import()`。
+
+联调自测（两个服务都起好）：
+
+```bash
+cd ../python-fastapi-backend
+python scripts/e2e_nl_allocate.py          # 4 条用例 / 26 项断言，约 10 秒
+python scripts/e2e_nl_allocate.py --skip-llm   # 只查端点，不烧 token
+```

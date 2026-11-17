@@ -1,5 +1,6 @@
 // NestJS 启动入口 — 优雅启动 / 退出
 
+import './config/load-env'; // 必须最先执行：db/engine 在模块加载时读 DATABASE_URL
 import * as readline from 'readline';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app';

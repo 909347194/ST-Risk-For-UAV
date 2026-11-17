@@ -1,0 +1,347 @@
+// NL Intent Service — 编排：自然语言 → LLM 结构化解析 → 组装 Python /tasks/allocate 报文
+//
+// 分工：
+//   LLM   只负责「理解」（scenario + tasks + 字段证据）
+//   Service 负责「拼装」（读库取 uavs/stations、推导算法、坐标兜底、诊断信息）
+//   Python 只负责「求解」（分配 + 可选充电规划）
+//
+// 这样换后端契约时只改本文件，不用重新调 prompt。
+
+import { Injectable, Logger } from '@nestjs/common';
+import { PythonBackendClient } from '@/clients';
+import { PiAiFactory } from './llm/pi-ai.factory';
+import { getEmitPlanTool } from './llm/scenario.tool';
+import { NL_INTENT_SYSTEM_PROMPT } from './llm/prompt';
+import { ResourceRepo, type StationRow, type UavRow } from './repositories/resource.repo';
+
+// ── LLM 工具输出形状（emit_plan 的 arguments）──────────────────
+
+export interface ScenarioOut {
+  access_mode: 'single' | 'multi' | null;
+  return_mode: 'open' | 'depot' | 'nest' | null;
+  cooperative: boolean | null;
+  has_dependencies: boolean | null;
+  time_windows: boolean | null;
+  priority_mix: boolean | null;
+  heterogeneous: boolean | null;
+  charging: boolean | null;
+  time_budget_ms: number | null;
+}
+
+interface LlmTaskOut {
+  name: string;
+  priority?: 'low' | 'medium' | 'high' | 'urgent';
+  payload_weight_kg?: number;
+  time_limit_sec?: number;
+  x?: number;
+  y?: number;
+  z?: number;
+}
+
+interface EmitPlanArgs {
+  scenario: ScenarioOut;
+  tasks: LlmTaskOut[];
+  field_evidence?: Record<string, string[]>;
+  unsupported_reason?: string;
+}
+
+// ── 对外返回形状 ──────────────────────────────────────────────
+
+/** 可直接 POST 给 Python /api/v1/tasks/allocate 的报文 */
+export interface AllocateRequestOut {
+  uavs: UavRow[];
+  tasks: Array<{
+    id: string;
+    position: { x: number; y: number; z: number };
+    priority: string;
+    payload_weight: number;
+    time_limit: number | null;
+  }>;
+  stations: StationRow[];
+  algorithm: string;
+  params: Record<string, unknown> | null;
+  energy_strategy: string;
+}
+
+export interface ParsedTask {
+  id: string;
+  name: string;
+  position: { x: number; y: number; z: number };
+  priority: string;
+  payload_weight: number;
+  time_limit: number | null;
+  /** LLM 没给坐标，位置是 (0,0) 占位 —— 分配代价不可信 */
+  coordinateMissing: boolean;
+}
+
+export interface ParseResult {
+  instruction: string;
+  model: string;
+  /** LLM 对场景的解读（原样，供前端展示"它理解成了什么"） */
+  scenario: ScenarioOut;
+  /** 逐任务的中间产物（带 name，便于前端展示；name 不进 Python 报文） */
+  tasks: ParsedTask[];
+  /** 可以直接 POST /api/v1/tasks/allocate 的报文 */
+  request: AllocateRequestOut;
+  /** 每个已识别字段的取值 + 原文证据 */
+  fields: Record<string, { value: unknown; evidence: string[] }>;
+  unsupported: boolean;
+  unsupportedReason: string | null;
+  warnings: string[];
+  /** execute=true 时附上 Python 分配结果 */
+  allocation?: unknown;
+}
+
+/** scenario 里非算法维度，只是描述，进不了 Python 报文 */
+const ALGORITHM_BY_MODE: Record<string, string> = {
+  single: 'hungarian',
+  multi: 'cw',
+};
+
+const CN_DIGIT: Record<string, number> = {
+  零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
+};
+
+/** 中文数字（1–99）或阿拉伯数字 → number；解析不出返回 null */
+function parseCount(raw: string): number | null {
+  if (/^\d+$/.test(raw)) return Number(raw);
+  if (raw === '十') return 10;
+  const m = raw.match(/^([一二两三四五六七八九])?十([一二三四五六七八九])?$/);
+  if (m) return (m[1] ? CN_DIGIT[m[1]] : 1) * 10 + (m[2] ? CN_DIGIT[m[2]] : 0);
+  if (raw.length === 1 && raw in CN_DIGIT) return CN_DIGIT[raw];
+  return null;
+}
+
+/** 从自然语言里抠「N 架 / N 台」的机数，用于和库里 idle 机数对账 */
+export function uavCountInText(text: string): number | null {
+  const m = text.match(/(\d+|[零一二两三四五六七八九十]{1,3})\s*(?:架|台)/);
+  return m ? parseCount(m[1]) : null;
+}
+
+@Injectable()
+export class NlIntentService {
+  private readonly logger = new Logger(NlIntentService.name);
+
+  constructor(
+    private readonly piFactory: PiAiFactory,
+    private readonly resourceRepo: ResourceRepo,
+    private readonly pythonClient: PythonBackendClient,
+  ) {}
+
+  async parse(
+    instruction: string,
+    options: {
+      execute?: boolean;
+      algorithm?: string;
+      locations?: { x: number; y: number; z?: number }[];
+    } = {},
+  ): Promise<ParseResult> {
+    const warnings: string[] = [];
+
+    // ── 1. LLM 理解 ─────────────────────────────────────────
+    const args = await this.callLlm(instruction);
+
+    // ── 2. 不支持维度（先判前置，不污染后续）────────────────
+    let unsupportedReason: string | null = args.unsupported_reason ?? null;
+    if (args.scenario.cooperative === true && !unsupportedReason) {
+      unsupportedReason = '多机协同打击（多机打同一目标）当前求解器不支持';
+    }
+    if (args.scenario.has_dependencies === true && !unsupportedReason) {
+      unsupportedReason = '任务间前置依赖当前求解器不支持';
+    }
+    const unsupported = Boolean(unsupportedReason);
+
+    if (args.scenario.time_budget_ms !== null && (args.scenario.time_budget_ms ?? 0) <= 0) {
+      warnings.push(`time_budget_ms=${args.scenario.time_budget_ms} 非正，已置 null`);
+      args.scenario.time_budget_ms = null;
+    }
+    if (args.scenario.time_budget_ms !== null) {
+      warnings.push(
+        `time_budget_ms=${args.scenario.time_budget_ms} 仅作场景描述：Python /tasks/allocate 不支持求解时限，已忽略`,
+      );
+    }
+    if (args.scenario.return_mode && args.scenario.return_mode !== 'open') {
+      warnings.push(
+        `return_mode=${args.scenario.return_mode} 仅作场景描述：分配器不计算返航航段，航程需在航线规划阶段补`,
+      );
+    }
+    if (args.scenario.time_windows === true) {
+      warnings.push('time_windows=true：仅任务级 time_limit 生效，窗口需由任务 time_limit 表达');
+    }
+
+    // ── 3. 读资源池 ─────────────────────────────────────────
+    const [uavs, stations] = await Promise.all([
+      this.resourceRepo.findCandidateUavs(),
+      this.resourceRepo.findStations(),
+    ]);
+    if (uavs.length === 0) {
+      warnings.push('数据库中无 idle 状态的无人机，request.uavs 为空（Python 会返回 422）');
+    }
+    const mentioned = uavCountInText(instruction);
+    if (mentioned !== null && mentioned !== uavs.length) {
+      warnings.push(
+        `自然语言提到 ${mentioned} 架，但库中 idle 无人机 ${uavs.length} 架 —— 实际按 ${uavs.length} 架分配`,
+      );
+    }
+    if (args.scenario.charging === true && stations.length === 0) {
+      warnings.push('自然语言提到充电/换电，但库中无充电站，已按 stations 为空处理');
+    }
+
+    // ── 4. 任务落地（坐标缺失显式标记）──────────────────────
+    // 坐标优先级：LLM 原句里明确给的 > 调用方注入的 locations（前端点图）> (0,0)
+    const injected = options.locations ?? [];
+    const tasks: ParsedTask[] = (args.tasks ?? []).map((t, i) => {
+      const fromLlm = t.x !== undefined && t.y !== undefined;
+      const fromCaller = !fromLlm && injected[i] !== undefined;
+      const pos = fromLlm
+        ? { x: t.x as number, y: t.y as number, z: t.z ?? 0 }
+        : fromCaller
+          ? { x: injected[i].x, y: injected[i].y, z: injected[i].z ?? 0 }
+          : { x: 0, y: 0, z: 0 };
+      return {
+        id: `task-${i + 1}`,
+        name: t.name || `任务${i + 1}`,
+        position: pos,
+        priority: t.priority ?? 'medium',
+        payload_weight: t.payload_weight_kg ?? 0,
+        time_limit: t.time_limit_sec ?? null,
+        coordinateMissing: !fromLlm && !fromCaller,
+      };
+    });
+    if (injected.length > tasks.length) {
+      warnings.push(
+        `locations 给了 ${injected.length} 个，但只识别出 ${tasks.length} 个任务，多余的已忽略`,
+      );
+    }
+
+    if (tasks.length === 0) {
+      warnings.push('未从自然语言识别到任务，request.tasks 为空（Python 会返回 422）');
+    }
+    const missingCount = tasks.filter((t) => t.coordinateMissing).length;
+    if (missingCount > 0) {
+      warnings.push(
+        `${missingCount}/${tasks.length} 个任务未给出坐标，已置 (0,0)：分配代价与航程不可信，` +
+          `请补充坐标或改由前端传占位点`,
+      );
+    }
+
+    // ── 5. 算法推导 ─────────────────────────────────────────
+    const algorithm = this.pickAlgorithm(args.scenario, options.algorithm);
+    if (options.algorithm) {
+      warnings.push(
+        `算法由请求指定为 ${options.algorithm}（仅按场景自动推导会是 ${this.pickAlgorithm(args.scenario)}）`,
+      );
+    }
+    const params = this.pickParams(algorithm);
+
+    // ── 6. 组装 Python 报文 ─────────────────────────────────
+    const energyStrategy = args.scenario.charging === true ? 'auto' : 'none';
+    const request: AllocateRequestOut = {
+      uavs,
+      tasks: tasks.map(({ id, position, priority, payload_weight, time_limit }) => ({
+        id,
+        position,
+        priority,
+        payload_weight,
+        time_limit,
+      })),
+      stations,
+      algorithm,
+      params,
+      energy_strategy: energyStrategy,
+    };
+
+    // ── 7. 字段证据层 ───────────────────────────────────────
+    const evidence = args.field_evidence ?? {};
+    const fields: ParseResult['fields'] = {};
+    for (const [k, v] of Object.entries(args.scenario)) {
+      if (v !== null) fields[k] = { value: v, evidence: evidence[k] ?? [] };
+    }
+
+    const desc = this.piFactory.describe();
+    const result: ParseResult = {
+      instruction,
+      model: `${desc.provider}/${desc.model}`,
+      scenario: args.scenario,
+      tasks,
+      request,
+      fields,
+      unsupported,
+      unsupportedReason,
+      warnings,
+    };
+
+    // ── 8. 可选：直接代调 Python ────────────────────────────
+    if (options.execute) {
+      if (uavs.length === 0 || tasks.length === 0) {
+        warnings.push('execute 已跳过：uavs 或 tasks 为空，Python 会直接 422');
+      } else {
+        result.allocation = await this.pythonClient.allocateTasks(
+          request as unknown as Record<string, unknown>,
+          60000,
+        );
+      }
+    }
+
+    return result;
+  }
+
+  health() {
+    return this.piFactory.describe();
+  }
+
+  /** 场景 → 算法：异构/大机群优先 de，多目标巡回用 cw，其余一对一用 hungarian */
+  private pickAlgorithm(s: ScenarioOut, override?: string): string {
+    if (override) return override;
+    if (s.heterogeneous === true) return 'de';
+    if (s.access_mode === 'multi') return ALGORITHM_BY_MODE.multi;
+    return ALGORITHM_BY_MODE.single;
+  }
+
+  /** de 的默认种群/代数按任务规模给一档，其余算法无参数 */
+  private pickParams(algorithm: string): Record<string, unknown> | null {
+    if (algorithm !== 'de') return null;
+    return { pop_size: 40, generations: 60 };
+  }
+
+  /** 调 pi-ai，取出 emit_plan 工具调用参数 */
+  private async callLlm(instruction: string): Promise<EmitPlanArgs> {
+    const context = {
+      systemPrompt: NL_INTENT_SYSTEM_PROMPT,
+      messages: [{ role: 'user' as const, content: instruction, timestamp: Date.now() }],
+      tools: [await getEmitPlanTool()],
+    };
+
+    let resp;
+    try {
+      resp = await this.piFactory.complete(context);
+    } catch (err) {
+      const msg = (err as Error).message ?? String(err);
+      if (/abort|timeout|The operation was aborted/i.test(msg)) {
+        throw new LlmTimeoutError(`LLM 调用超时（>${this.piFactory.timeoutMs}ms）`);
+      }
+      throw new LlmError(`LLM 调用失败: ${msg}`);
+    }
+
+    const toolCall = resp.content.find((b) => b.type === 'toolCall');
+    if (!toolCall || toolCall.type !== 'toolCall' || toolCall.name !== 'emit_plan') {
+      const text = resp.content
+        .filter((b) => b.type === 'text')
+        .map((b) => (b.type === 'text' ? b.text : ''))
+        .join('');
+      throw new LlmInvalidOutputError(
+        `模型未按要求调用 emit_plan 工具。模型回复: ${text.slice(0, 200)}`,
+      );
+    }
+
+    const args = toolCall.arguments as unknown as EmitPlanArgs;
+    if (!args || typeof args !== 'object' || !args.scenario) {
+      throw new LlmInvalidOutputError('emit_plan 参数缺少 scenario 字段');
+    }
+    return args;
+  }
+}
+
+export class LlmError extends Error {}
+export class LlmTimeoutError extends LlmError {}
+export class LlmInvalidOutputError extends LlmError {}
