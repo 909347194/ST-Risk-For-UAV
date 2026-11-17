@@ -63,7 +63,14 @@ async function buildEmitPlanTool(): Promise<Tool> {
 
       tasks: Type.Array(
         Type.Object({
-          name: Type.String({ description: '任务简述，如"火灾侦察"/"配送点3"' }),
+          name: Type.String({ description: '任务简述，如"色拉寺巡检"/"配送点3"' }),
+          place_name: Type.Optional(
+            Type.String({
+              description:
+                '用户口中提到的**真实地名**原词，如"色拉寺""八廓街""拉萨火车站"。' +
+                '坐标由后端查 POI 库得到；用户没提地名就不要填，也不要编坐标。',
+            }),
+          ),
           priority: Type.Optional(
             Type.Union([
               Type.Literal('low'),
@@ -74,11 +81,17 @@ async function buildEmitPlanTool(): Promise<Tool> {
           ),
           payload_weight_kg: Type.Optional(Type.Number({ description: '所需载荷 kg' })),
           time_limit_sec: Type.Optional(Type.Number({ description: '时间限制秒' })),
-          x: Type.Optional(Type.Number({ description: '若用户明确给了 x 坐标才填，否则省略' })),
-          y: Type.Optional(Type.Number({ description: '若用户明确给了 y 坐标才填，否则省略' })),
-          z: Type.Optional(Type.Number({ description: '若用户明确给了 z 坐标才填，否则省略' })),
+          x: Type.Optional(
+            Type.Number({ description: '仅在用户原句明确给出 x 坐标时才填，否则省略' }),
+          ),
+          y: Type.Optional(
+            Type.Number({ description: '仅在用户原句明确给出 y 坐标时才填，否则省略' }),
+          ),
+          z: Type.Optional(
+            Type.Number({ description: '仅在用户原句明确给出 z 坐标时才填，否则省略' }),
+          ),
         }),
-        { description: '从自然语言识别出的任务列表' },
+        { description: '从自然语言识别出的任务列表；每个任务应尽量带上地名' },
       ),
 
       /** 可选：每个已识别字段的原文证据短语（供前端展示"凭什么这么判断"） */

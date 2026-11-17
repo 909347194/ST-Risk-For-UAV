@@ -156,7 +156,9 @@ src/
         │   ├── pi-ai.factory.ts       #   provider/model 由 env 决定
         │   └── esm.ts                 #   CJS 工程里加载 ESM-only 包
         └── repositories/
-            └── resource.repo.ts       #   读 uavs / charging_stations
+            ├── resource.repo.ts       #   读 uavs / charging_stations
+            ├── poi.repo.ts            #   地名 → pois 表 → 经纬度 + 局部米制
+            └── task.repo.ts           #   解析出的任务 upsert 回 tasks 表
 ```
 
 ### 各层职责
@@ -499,7 +501,8 @@ cd ../python-fastapi-backend && python scripts/e2e_airspace_plan.py
 | 环节 | 谁做 | 产出 |
 |---|---|---|
 | 理解 | LLM（pi-ai 工具调用 `emit_plan`） | scenario 描述符 + 任务列表 + 字段证据 |
-| 拼装 | `NlIntentService` | 读库取 uavs/stations、推算法、坐标兜底、诊断告警 |
+| 落坐标 | `PoiRepo`（查 `pois` 表） | 地名 → WGS84 + 局部米制 x/y；查不到直接 422 |
+| 拼装 | `NlIntentService` | 读库取 uavs/stations、推算法、任务写回 `tasks` 表、诊断告警 |
 | 求解 | Python `POST /tasks/allocate` | 分配结果（可选，`execute: true` 才调） |
 
 **LLM 不拼报文**。这样换后端契约只改 service，不用重新调 prompt —— prompt 只约束
@@ -514,12 +517,13 @@ cd ../python-fastapi-backend && python scripts/e2e_airspace_plan.py
 
 ```json
 {
-  "instruction": "一架无人机依次巡检3个点，急的那两个先看",
-  "locations": [{"x": 100, "y": 0}, {"x": 300, "y": 150}],
-  "execute": true,
-  "algorithm": "cw"
+  "instruction": "一架无人机依次去大昭寺、色拉寺、罗布林卡巡检，色拉寺最急",
+  "execute": true
 }
 ```
+
+坐标不用传 —— 指令里的地名就是坐标来源。`locations` 只在两种情况下用：前端点了图、
+或用户直接报了坐标；两者都没有又名查不到时，返回 **422 `未识别到真实地名`**。
 
 返回：
 
@@ -528,8 +532,11 @@ cd ../python-fastapi-backend && python scripts/e2e_airspace_plan.py
   "instruction": "...",
   "model": "deepseek/deepseek-flash",
   "scenario": { "access_mode": "multi", "return_mode": null, "...": "..." },
-  "tasks": [{ "id": "task-1", "name": "巡检点1", "position": {"x":100,"y":0,"z":0},
-              "priority": "urgent", "coordinateMissing": false }],
+  "tasks": [{ "id": "nl-4e8de97b3c96", "name": "色拉寺巡检", "place": "色拉寺",
+              "poi": { "name": "色拉寺", "lon": 91.1331, "lat": 29.6975,
+                       "x": 386.2, "y": 5262.2, "match": "exact" },
+              "position": {"x":386.2,"y":5262.2,"z":0},
+              "priority": "urgent", "positionSource": "poi", "coordinateMissing": false }],
   "request": { "uavs": [], "tasks": [], "stations": [], "algorithm": "cw",
                "params": null, "energy_strategy": "none" },
   "fields": { "access_mode": { "value": "multi", "evidence": ["3个点"] } },
@@ -555,11 +562,35 @@ LLM 只判断「是不是一架飞多点、机型是否异构」，算法由 ser
 
 `algorithm` 字段可强制覆盖，此时 `warnings` 里会写明「按场景推导本应是 X」。
 
-### 坐标从哪来
+### 地名 → 坐标（`pois` 表）
 
-自然语言里通常没有坐标，优先级：**LLM 原句明确给出 > 请求体 `locations`（前端点图
-注入）> (0,0) 占位**。落到 (0,0) 时 `coordinateMissing: true` 且 `warnings` 明确
-说明「分配代价与航程不可信」—— 不静默当原点，否则多个任务会挤在一点、代价恒为 0。
+自然语言里没有坐标，只有地名。**LLM 被明令禁止编坐标**（prompt 里写了「即使你知道
+拉萨经纬度也不要填」），它只输出 `place_name`；坐标由 `PoiRepo` 查 `pois` 表得到：
+
+| 档 | 规则 | 例子 |
+|---|---|---|
+| exact | `name_norm` 全等 | 「色拉寺」→ 色拉寺 |
+| alias | 命中 `aliases`（alt_name / name:zh / 括号前核心名） | 「布达拉宫」→ 布达拉宫 |
+| fuzzy | 双向包含 | 「大昭」→ 大昭寺；「八廓街」→ 八廓街道 |
+
+都查不到就整单 422，不给半个方案：
+
+```json
+{ "message": "未识别到真实地名",
+  "unrecognized": ["火星基地", "赛博坦广场"],
+  "suggestions": [{ "place": "火星基地", "suggestions": [] }] }
+```
+
+为什么不做 (0,0) 兜底：多个任务会挤在原点、分配代价恒为 0，看起来"成功了"其实全是假数据。
+
+### 任务写回 `tasks` 表
+
+解析成功的任务会 upsert 进 `tasks`（`id` 由「地名 + 坐标」哈希成 `nl-xxxx`）：
+- 换措辞（「大昭寺巡检」/「大昭寺看看」）落同一行，不越攒越多；
+- `allocation_items.task_id` 从此指向真实记录，不再悬空；
+- 前端与 ④ 任务分配查的是同一批任务。
+
+落库失败只加一条 warning，不影响本次返回。
 
 ### 会告警但不阻断的情况
 
@@ -567,6 +598,8 @@ LLM 只判断「是不是一架飞多点、机型是否异构」，算法由 ser
 - 提到充电但 `charging_stations` 表不存在/为空
 - `time_budget_ms`、`return_mode` 是统筹求解（Python `POST /paths/solve`）的维度，`/tasks/allocate` 不消费 → 明说已忽略
 - 识别到 0 个任务（闲聊）→ 空报文 + 告警，而不是假装成功
+- 地名没命中但调用方传了 `locations[i]` → 用注入坐标，并写明「第 i 个地名未命中」
+- `tasks` 表写入失败 → 本次结果照常返回，附加「任务只在响应里，未落库」
 
 ### 配置
 

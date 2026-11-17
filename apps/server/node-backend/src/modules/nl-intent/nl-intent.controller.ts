@@ -8,6 +8,7 @@ import {
   LlmInvalidOutputError,
   LlmTimeoutError,
   NlIntentService,
+  PlaceNotFoundError,
 } from './nl-intent.service';
 
 @Controller('nl')
@@ -24,6 +25,16 @@ export class NlIntentController {
         locations: body.locations,
       });
     } catch (err) {
+      if (err instanceof PlaceNotFoundError) {
+        throw new HttpException(
+          {
+            message: '未识别到真实地名',
+            unrecognized: err.missing.map((m) => m.place),
+            suggestions: err.missing,
+          },
+          422,
+        );
+      }
       if (err instanceof LlmTimeoutError) {
         throw new HttpException({ message: err.message }, 504);
       }

@@ -8,11 +8,18 @@
 // 这样换后端契约时只改本文件，不用重新调 prompt。
 
 import { Injectable, Logger } from '@nestjs/common';
+import { createHash } from 'node:crypto';
 import { PythonBackendClient } from '@/clients';
 import { PiAiFactory } from './llm/pi-ai.factory';
 import { getEmitPlanTool } from './llm/scenario.tool';
 import { NL_INTENT_SYSTEM_PROMPT } from './llm/prompt';
-import { ResourceRepo, type StationRow, type UavRow } from './repositories/resource.repo';
+import {
+  ResourceRepo,
+  type StationRow,
+  type UavRow,
+} from './repositories/resource.repo';
+import { PoiRepo, corePlace, normPlace, type PoiHit } from './repositories/poi.repo';
+import { TaskRepo } from './repositories/task.repo';
 
 // ── LLM 工具输出形状（emit_plan 的 arguments）──────────────────
 
@@ -30,6 +37,8 @@ export interface ScenarioOut {
 
 interface LlmTaskOut {
   name: string;
+  /** 用户嘴里说的地名（"色拉寺""八廓街"），坐标只能由它查库得到 */
+  place_name?: string;
   priority?: 'low' | 'medium' | 'high' | 'urgent';
   payload_weight_kg?: number;
   time_limit_sec?: number;
@@ -66,11 +75,17 @@ export interface AllocateRequestOut {
 export interface ParsedTask {
   id: string;
   name: string;
+  /** 用户说的地名（LLM 原样），没提到则为 null */
+  place: string | null;
+  /** 命中 POI 库的结果；没命中（或用户直接给了坐标）为 null */
+  poi: PoiHit | null;
   position: { x: number; y: number; z: number };
   priority: string;
   payload_weight: number;
   time_limit: number | null;
-  /** LLM 没给坐标，位置是 (0,0) 占位 —— 分配代价不可信 */
+  /** 坐标来源：poi=查地名库；request=LLM 原句给了坐标；caller=前端注入；none=占位 */
+  positionSource: 'poi' | 'llm' | 'caller' | 'none';
+  /** 没拿到真实坐标，位置是 (0,0) 占位 —— 分配代价不可信 */
   coordinateMissing: boolean;
 }
 
@@ -125,6 +140,8 @@ export class NlIntentService {
   constructor(
     private readonly piFactory: PiAiFactory,
     private readonly resourceRepo: ResourceRepo,
+    private readonly poiRepo: PoiRepo,
+    private readonly taskRepo: TaskRepo,
     private readonly pythonClient: PythonBackendClient,
   ) {}
 
@@ -187,27 +204,74 @@ export class NlIntentService {
       warnings.push('自然语言提到充电/换电，但库中无充电站，已按 stations 为空处理');
     }
 
-    // ── 4. 任务落地（坐标缺失显式标记）──────────────────────
-    // 坐标优先级：LLM 原句里明确给的 > 调用方注入的 locations（前端点图）> (0,0)
+    // ── 4. 任务落地：地名 → POI 库 → 坐标 ────────────────────
+    // 坐标只认三种来源：LLM 原句明确给的坐标 > POI 地名库 > 调用方注入的 locations。
+    // 三者都没有 → 直接 422「未识别到真实地名」，不再静默置 (0,0) 造一个假分配。
     const injected = options.locations ?? [];
-    const tasks: ParsedTask[] = (args.tasks ?? []).map((t, i) => {
+    const rawTasks = args.tasks ?? [];
+    const poiMap = await this.poiRepo.resolve(rawTasks.map((t) => t.place_name ?? ''));
+
+    const tasks: ParsedTask[] = [];
+    const unresolved: Array<{ place: string; suggestions: string[] }> = [];
+
+    for (let i = 0; i < rawTasks.length; i += 1) {
+      const t = rawTasks[i];
       const fromLlm = t.x !== undefined && t.y !== undefined;
-      const fromCaller = !fromLlm && injected[i] !== undefined;
-      const pos = fromLlm
-        ? { x: t.x as number, y: t.y as number, z: t.z ?? 0 }
-        : fromCaller
-          ? { x: injected[i].x, y: injected[i].y, z: injected[i].z ?? 0 }
-          : { x: 0, y: 0, z: 0 };
-      return {
-        id: `task-${i + 1}`,
-        name: t.name || `任务${i + 1}`,
-        position: pos,
+      const key = normPlace(corePlace(t.place_name));
+      const poi = key ? (poiMap.get(key) ?? null) : null;
+      const caller = injected[i];
+
+      let position: { x: number; y: number; z: number };
+      let positionSource: ParsedTask['positionSource'];
+
+      if (fromLlm) {
+        position = { x: t.x as number, y: t.y as number, z: t.z ?? 0 };
+        positionSource = 'llm';
+      } else if (poi) {
+        position = { x: poi.x, y: poi.y, z: 0 };
+        positionSource = 'poi';
+      } else if (caller) {
+        position = { x: caller.x, y: caller.y, z: caller.z ?? 0 };
+        positionSource = 'caller';
+        if (t.place_name) {
+          warnings.push(
+            `地名「${t.place_name}」未在 POI 库命中，坐标取自调用方注入的 locations[${i}]`,
+          );
+        }
+      } else {
+        position = { x: 0, y: 0, z: 0 };
+        positionSource = 'none';
+        unresolved.push({
+          place: (t.place_name || t.name || `任务${i + 1}`).trim(),
+          suggestions: [],
+        });
+      }
+
+      const name = t.name || (t.place_name ?? `任务${i + 1}`);
+      tasks.push({
+        // id 用**地名**而不是任务名：同一地点叫「大昭寺巡检」还是「大昭寺」
+        // 都应该落到同一行，免得每次换措辞就在 tasks 表里多一条
+        id: taskIdFor(t.place_name || name, position),
+        name,
+        place: t.place_name ?? null,
+        poi,
+        position,
         priority: t.priority ?? 'medium',
         payload_weight: t.payload_weight_kg ?? 0,
         time_limit: t.time_limit_sec ?? null,
-        coordinateMissing: !fromLlm && !fromCaller,
-      };
-    });
+        positionSource,
+        coordinateMissing: positionSource === 'none',
+      });
+    }
+
+    // 有地名没落地 → 补齐候选建议后整单拒绝（不给半个方案）
+    if (unresolved.length > 0) {
+      for (const miss of unresolved) {
+        miss.suggestions = await this.poiRepo.suggest(miss.place);
+      }
+      throw new PlaceNotFoundError(unresolved);
+    }
+
     if (injected.length > tasks.length) {
       warnings.push(
         `locations 给了 ${injected.length} 个，但只识别出 ${tasks.length} 个任务，多余的已忽略`,
@@ -217,12 +281,26 @@ export class NlIntentService {
     if (tasks.length === 0) {
       warnings.push('未从自然语言识别到任务，request.tasks 为空（Python 会返回 422）');
     }
-    const missingCount = tasks.filter((t) => t.coordinateMissing).length;
-    if (missingCount > 0) {
-      warnings.push(
-        `${missingCount}/${tasks.length} 个任务未给出坐标，已置 (0,0)：分配代价与航程不可信，` +
-          `请补充坐标或改由前端传占位点`,
-      );
+
+    // 写回 tasks 表：任务点变成可追溯的主数据，allocation_items.task_id 不再悬空
+    if (tasks.length > 0) {
+      try {
+        const written = await this.taskRepo.upsertMany(
+          tasks.map((t) => ({
+            id: t.id,
+            name: t.name,
+            position: t.position,
+            priority: t.priority,
+            payload_weight: t.payload_weight,
+            time_limit: t.time_limit,
+          })),
+        );
+        if (written !== tasks.length) {
+          warnings.push(`tasks 落库 ${written}/${tasks.length} 条，可能有重复地名被合并`);
+        }
+      } catch {
+        warnings.push('tasks 落库失败：任务只在本次响应里返回，未写入 tasks 表');
+      }
     }
 
     // ── 5. 算法推导 ─────────────────────────────────────────
@@ -345,3 +423,19 @@ export class NlIntentService {
 export class LlmError extends Error {}
 export class LlmTimeoutError extends LlmError {}
 export class LlmInvalidOutputError extends LlmError {}
+
+/** 地名查不到 → 422。携带候选，让调用方能提示"你是不是想说…" */
+export class PlaceNotFoundError extends Error {
+  constructor(readonly missing: Array<{ place: string; suggestions: string[] }>) {
+    super(`未识别到真实地名: ${missing.map((m) => m.place).join('、')}`);
+  }
+}
+
+/** 任务 id：地名 + 坐标哈希 —— 重复解析同一地点复用同一行，不越攒越多 */
+function taskIdFor(name: string, pos: { x: number; y: number }): string {
+  const h = createHash('sha1')
+    .update(`${normPlace(corePlace(name))}|${pos.x.toFixed(2)}|${pos.y.toFixed(2)}`)
+    .digest('hex')
+    .slice(0, 12);
+  return `nl-${h}`;
+}

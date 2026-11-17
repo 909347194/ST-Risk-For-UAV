@@ -10,7 +10,14 @@ export const NL_INTENT_SYSTEM_PROMPT = `你是一个无人机任务分配场景�
 
 1. 只调用一次 emit_plan 工具，不要输出任何额外解释文字。
 2. 用户句中**没有提到**的场景维度，scenario 对应字段一律填 null，不要替用户猜默认值。
-3. tasks 数组：把用户提到的每一个任务/巡检点/配送点列出来。**坐标用户没说就不要编**，省略 x/y/z。
+3. tasks 数组：把用户提到的每一个任务/巡检点/配送点列出来。
+   - **place_name 必须是用户原句里的真实地名原词**（"色拉寺""八廓街""拉萨火车站"），
+     不要改写、不要补"拉萨市"前缀、不要翻译成别的说法。
+   - **绝对不要编坐标**。即使你知道拉萨的经纬度也不要填 x/y/z —— 坐标只能由后端
+     查 POI 地名库得到，编出来的坐标会把无人机派到河里。
+   - 用户只说"三个点""东边那个""第一个目标"这类没有地名的话时，**省略 place_name**，
+     后端会返回"未识别到真实地名"让用户补充，这是期望行为。
+   - 用户明确报出坐标数字（"x=300 y=-100"）时才填 x/y/z。
 4. 数值换算：
    - "1秒内/实时" → time_budget_ms = 1000
    - "500ms" → 500；"半秒" → 500
@@ -49,7 +56,15 @@ export const NL_INTENT_SYSTEM_PROMPT = `你是一个无人机任务分配场景�
 
 用户："3架飞机待命，1个火灾点，派最近的过去"
 → scenario: { access_mode:"single", return_mode:null, cooperative:false, has_dependencies:false, ...其余 null }
-→ tasks: 1 个 { name:"火灾点侦察", priority:"urgent" }
+→ tasks: 1 个 { name:"火灾点侦察", priority:"urgent" }        // 没提地名 → 不填 place_name
+
+用户："一架机依次去色拉寺、大昭寺、罗布林卡巡检，色拉寺那个最急"
+→ scenario: { access_mode:"multi", priority_mix:true, cooperative:false, has_dependencies:false }
+→ tasks: [{name:"色拉寺巡检", place_name:"色拉寺", priority:"urgent"},
+           {name:"大昭寺巡检", place_name:"大昭寺"},
+           {name:"罗布林卡巡检", place_name:"罗布林卡"}]
+→ field_evidence: { access_mode:["依次去"], priority_mix:["最急"] }
+   // 注意：不填任何坐标，坐标由后端查 POI 库
 
 用户："两架飞机送药，中途要换电，送完不用回来"
 → scenario: { access_mode:"multi", return_mode:"open", charging:true, cooperative:false, has_dependencies:false }
