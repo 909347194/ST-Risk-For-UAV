@@ -18,11 +18,23 @@ router = APIRouter()
 
 @router.post("/evaluate", response_model=AdaptabilityResponse)
 async def evaluate_adaptability(req: AdaptabilityRequest) -> AdaptabilityResponse:
-    """评估单架 UAV 对任务的适配度"""
-    try:
-        uav = await uav_resource.get_uav(req.uav_id)
-    except InsufficientResourceError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+    """评估单架 UAV 对任务的适配度
+
+    内联 `uav` 优先于 `uav_id` 查库：Node 侧的机型数据在自己的库里，
+    不保证本服务已存该机（默认内存后端更是必然查不到）。
+    """
+    if req.uav is not None:
+        if req.uav_id and req.uav_id != req.uav.id:
+            raise HTTPException(
+                status_code=400,
+                detail=f"uav_id={req.uav_id} 与 uav.id={req.uav.id} 不一致",
+            )
+        uav = req.uav
+    else:
+        try:
+            uav = await uav_resource.get_uav(req.uav_id)  # type: ignore[arg-type]
+        except InsufficientResourceError as e:
+            raise HTTPException(status_code=404, detail=str(e))
 
     result = service.evaluate(uav, req.task, req.min_battery_reserve)
 

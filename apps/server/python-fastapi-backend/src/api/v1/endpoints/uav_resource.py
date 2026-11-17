@@ -4,7 +4,7 @@ from fastapi import APIRouter, HTTPException
 
 from src.domain.enums import UAVStatus
 from src.domain.exceptions import InsufficientResourceError
-from src.domain.models import UAV, Position
+from src.domain.models import UAV
 from src.schemas.uav_resource import (
     UAVCreateRequest,
     UAVListResponse,
@@ -22,7 +22,7 @@ async def register_uav(req: UAVCreateRequest) -> UAVResponse:
     """注册一架无人机"""
     uav = UAV(
         id=req.id,
-        position=Position(x=req.x, y=req.y, z=req.z),
+        position=req.to_position(),
         speed=req.speed,
         max_payload=req.max_payload,
         battery=req.battery,

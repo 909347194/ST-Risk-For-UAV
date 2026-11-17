@@ -12,6 +12,7 @@ from src.schemas.task_allocation import (
     AllocateResponse,
     AllocationRunDetailResponse,
     AllocationRunListResponse,
+    to_recharge_plan_out,
 )
 from src.services import task_allocation as service
 
@@ -23,13 +24,17 @@ async def allocate_tasks(req: AllocateRequest) -> AllocateResponse:
     """提交任务分配请求"""
     started = time.perf_counter()
     try:
-        allocations, unassigned = service.allocate(
+        allocations, unassigned, plans = service.allocate_with_plans(
             uavs=req.uavs,
             tasks=req.tasks,
             algorithm=req.algorithm,
             params=req.params,
+            stations=req.stations,
+            sigma=req.sigma,
+            energy_strategy=req.energy_strategy,
         )
-    # 算法不存在、算法参数非法 — 均为客户端错误，须回传 400 而非 500
+    # 算法不存在、算法参数非法（uav_max_ranges 长度、energy_strategy、sigma 等）
+    # — 均为客户端错误，须回传 400 而非 500
     except (AlgorithmNotFoundError, ValueError) as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -49,6 +54,7 @@ async def allocate_tasks(req: AllocateRequest) -> AllocateResponse:
         allocations=allocations,
         unassigned_tasks=unassigned,
         algorithm_used=req.algorithm,
+        recharge_plans=[to_recharge_plan_out(p) for p in plans],
     )
 
 

@@ -19,13 +19,12 @@ def plan_path(
     """执行路径规划，返回完整路径方案"""
     algo_fn = get_algorithm(AlgorithmCategory.PATH_PLANNING, algorithm)
 
-    waypoints = algo_fn(
-        start=start,
-        goal=goal,
-        obstacles=obstacles,
-        **(params or {}),
-        **kwargs,
-    )
+    # params 与顶层显式字段（grid_resolution / bounds）可能同名：
+    # 直接两次展开会 TypeError（duplicate keyword）→ 500。合并后让顶层字段优先。
+    algo_kwargs = dict(params or {})
+    algo_kwargs.update(kwargs)
+
+    waypoints = algo_fn(start=start, goal=goal, obstacles=obstacles, **algo_kwargs)
 
     total_distance = 0.0
     for i in range(1, len(waypoints)):
