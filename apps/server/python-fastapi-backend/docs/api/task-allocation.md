@@ -8,7 +8,7 @@
 文末另附 Python 层直调接口，供服务内部或脚本使用。
 
 > **分支范围提示**：本分支的任务分配层**不含充电/补给规划**，**不含统筹自动选型**。
-> 充电层在 `feat/energy`，`/tasks/solve` 统筹端点在 `feat/solver`。
+> 充电层在 `feat/energy`；统筹端点（现为 `POST /paths/solve`，归 ⑤ 航线规划）在 `feat/solver`。
 
 ---
 
@@ -561,7 +561,7 @@ except (AlgorithmNotFoundError, ValueError) as e:
 | 6 | **`cw` / `de` 的 `unassigned_tasks` 恒为空** | 编码覆盖全部任务，容量超限靠罚分/修复缓解，不会显式报告"装不下" |
 | 7 | **`de_allocate` 丢弃求解统计** | `convergence_gen` / `history_min` 等 HTTP 层拿不到 |
 | 8 | **无充电/补给规划** | 本分支不含能量层；`cw`/`de` 只按航程上限约束，不规划中途充电 |
-| 9 | **无统筹自动选型** | 必须显式指定 `algorithm`；`/tasks/solve` 在 `feat/solver` 分支 |
+| 9 | **无统筹自动选型** | 必须显式指定 `algorithm`；统筹端点在 `feat/solver` 分支（现为 `POST /paths/solve`） |
 
 ---
 

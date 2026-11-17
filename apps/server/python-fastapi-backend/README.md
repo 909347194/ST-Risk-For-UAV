@@ -116,7 +116,7 @@ src/
 │           ├── task_adaptability.py   #   ② 任务适配评估
 │           ├── risk_assessment.py     #   ③ 飞行风险评估
 │           ├── task_allocation.py     #   ④ 任务分配
-│           ├── route_planning.py      #   ⑤ 航线规划
+│           ├── route_planning.py      #   ⑤ 航线规划 + 统筹求解（POST /paths/solve）
 │           └── flight_monitoring.py   #   ⑥ 飞行监控
 │
 ├── schemas/                           # API 契约层
@@ -124,6 +124,7 @@ src/
 │   ├── task_adaptability.py
 │   ├── risk_assessment.py
 │   ├── task_allocation.py
+│   ├── strategy.py                    #   统筹求解契约（ScenarioDescriptor / SolveRequest / SolveResponse）
 │   ├── route_planning.py
 │   └── flight_monitoring.py
 │
@@ -132,6 +133,8 @@ src/
 │   ├── task_adaptability/service.py
 │   ├── risk_assessment/service.py
 │   ├── task_allocation/service.py
+│   ├── strategy/                      #   统筹求解：router（归一化+选型）/ pipeline（执行）
+│   ├── airspace/                      #   空域模型：库行 ↔ 障碍物（内部模块，无对外 API）
 │   ├── route_planning/service.py
 │   └── flight_monitoring/service.py
 │
@@ -147,7 +150,10 @@ src/
 │   │   └── rrt.py                     #   快速随机树
 │   └── task_allocation/
 │       ├── hungarian.py               #   匈牙利算法
-│       └── auction.py                 #   拍卖算法
+│       ├── auction.py                 #   拍卖算法
+│       ├── clarke_wright/             #   CW 构造启发式（可挂能量层）
+│       ├── differential_evolution/    #   DE 优化（可挂能量层）
+│       └── energy/                    #   内层补给：可行性检查 / 贪心插站 / DP 最优
 │
 ├── repositories/                      # 数据访问层
 │   ├── base.py                        #   基础仓储
@@ -203,7 +209,9 @@ src/
 | POST | `/uavs` | 注册无人机 |
 | GET | `/uavs` | 获取无人机列表 |
 | GET | `/uavs/{id}` | 获取单个无人机 |
+| GET | `/uavs/{id}/snapshot` | 单机健康快照 |
 | PATCH | `/uavs/{id}/status` | 更新无人机状态 |
+| DELETE | `/uavs/{id}` | 注销无人机 |
 
 ### ② 任务适配评估 (`/adaptability`)
 
@@ -222,15 +230,24 @@ src/
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/tasks/allocate` | 任务分配（支持多算法：hungarian / auction / cw / de） |
+| POST | `/tasks/allocate` | 任务分配（支持多算法：hungarian / auction / cw / de，含充电站补给计划） |
 | GET | `/tasks/algorithms` | 列出可用的任务分配算法及其参数 |
+| GET | `/tasks/runs` | 历史分配运行列表（需 `UAV_REPOSITORY_BACKEND=db`） |
+| GET | `/tasks/runs/{run_id}` | 单次分配运行明细 |
 
-### ⑤ 航线规划 (`/paths`)
+### ⑤ 航线规划 (`/paths`) — 含统筹求解
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/paths/plan` | 航线规划 |
+| POST | `/paths/plan` | 航线规划（带 `model_id` 时读库里的空域模型取障碍，否则用传入的 `obstacles`） |
 | GET | `/paths/algorithms` | 列出可用路径规划算法 |
+| POST | `/paths/solve` | 统筹求解：按 `scenario` 自动选算法、执行、回补给计划与选型报告 |
+
+统筹求解不再单独占栏目，归在本栏。`/paths/solve` 与 `/tasks/allocate` 吃同一套
+`uavs / tasks / stations` 形状：`/nl/parse` 解析出的 `request` 打到
+`/tasks/allocate` 就是「按指定算法分配」，打到 `/paths/solve` 则多一层自动选型
+（`strategy_report` 会说明走了哪条规则）。契约详见
+[与 Node 后端对接](#与-node-后端对接)。
 
 ### ⑥ 飞行监控 (`/monitoring`)
 
@@ -238,10 +255,182 @@ src/
 |------|------|------|
 | POST | `/monitoring/snapshot` | 提交无人机健康快照 |
 | GET | `/monitoring/overview` | 监控总览 |
-| GET | `/monitoring/{uav_id}/track` | 获取飞行轨迹 |
-| GET | `/monitoring/alerts` | 获取告警列表 |
+| GET | `/monitoring/track/{uav_id}` | 获取飞行轨迹 |
+| GET | `/monitoring/alerts/{uav_id}` | 获取告警列表 |
+| DELETE | `/monitoring/alerts/{uav_id}` | 清除告警 |
+
+## 与 Node 后端对接
+
+Node 后端（NestJS，`apps/server/node-backend`）是**接口标准**：它写死的路径与请求形状，
+本服务必须原样接受。对接口径的回归测试见 `tests/test_api_node_contract.py`——payload
+全部照抄 Node 侧的真实输出，Node 改契约时这张表先红。
+
+### 端点映射（`node-backend/src/clients/python-backend/client.ts`）
+
+| Node 方法 | 实际路径 | 状态 |
+|-----------|----------|------|
+| `get('/health')`（对齐 Nest 自身健康检查语义） | `GET /api/v1/health` | ✅ `{"status":"ok"}` |
+| —（`nl/parse` 的 `request` 同样形状，可手工转发） | `POST /api/v1/paths/solve` | ✅ 并入 ⑤ 航线规划 |
+| `allocateTasks(params)` | `POST /api/v1/tasks/allocate` | ✅ |
+| `planPath(params)` | `POST /api/v1/paths/plan` | ✅ |
+| `assessRisk(params)` | `POST /api/v1/risk/assess` | ✅ |
+| `evaluateAdaptability(params)` | `POST /api/v1/adaptability/evaluate` | ✅ 支持内联 `uav` |
+
+### `/paths/solve` 契约
+
+```
+POST /api/v1/paths/solve
+{
+  "uavs":     [{ "id", "position": {x,y,z}, "speed", "max_payload", "battery", "status" }],
+  "tasks":    [{ "id", "position": {x,y,z}, "priority", "payload_weight", "time_limit" }],
+  "stations": [{ "id", "position": {x,y,z}, "power", "slots" }],
+  "scenario": { access_mode, return_mode, cooperative, has_dependencies,
+                time_windows, priority_mix, heterogeneous, charging, time_budget_ms },
+  "params":   null
+}
+→ 200 { allocations, unassigned_tasks, algorithm_used, recharge_plans, strategy_report }
+```
+
+- `scenario` 9 个字段全部可 `null` / 整体可缺省，由 `services/strategy/router.py:normalize()`
+  按数据推导（推导出来的字段名回在 `strategy_report.inferred_fields`）。
+- 选型规则：R1 一对一指派（hungarian）／R2 多目标（cw→de）／R3 含充电站（cw→de + 能量层）／
+  R4 `time_budget_ms < 1000` 降级只跑 cw。
+- `cooperative=true`、`has_dependencies=true`、`time_budget_ms<=0` → **400**
+  （Node 侧会前置拦截，Python 兜底，避免"只有调用方 400 才知道"）。
+- `uavs` / `tasks` 为 `min_length=1`：Node 的空机池（`ResourceRepo` 读库失败时返回 `[]`）
+  直接转发过来是 **422**，这是 Node README 里已记录的约定，不要改成"空池返回空解"。
+- 落库：`UAV_REPOSITORY_BACKEND=db` 时与 `/tasks/allocate` 同口径写 `allocation_runs` +
+  `allocation_items`（`algorithm` 记实际执行的算法，选型过程在 `strategy_report` 里回给调用方）。
+
+### 联调注意
+
+| 项 | 说明 |
+|----|------|
+| 地址 / 端口 | Node 读 `PYTHON_BACKEND_URL`，默认 `http://localhost:8000`；本服务默认 8000 |
+| 超时 | Node `PythonBackendClient` 默认 **10s** 超时；de 的 `generations`/`pop_size` 调大后单次 `/solve` 可能超过 10s → Node 侧报 `The operation was aborted`。要走大种群请同时调大 Node 侧 timeout，或用 `params` 压小规模 / 设 `time_budget_ms` 触发降级 |
+| 机型数据归属 | 机型在 **Node 自己的库**里，本服务默认内存后端并不持有它们 → `/adaptability/evaluate` 支持直接内联 `uav`；`/uavs` 注册同时接受 `position{x,y,z}`（Node 形状）与平铺 `x/y/z`（旧形状） |
+| 错误体 | 本服务是 FastAPI 的 `{"detail": ...}`，Node 是 `{"message": ...}`；Node 的 client 目前只抛 `Python backend <status>: <statusText>`，会丢掉 detail，排查请直接看 Python 日志 |
+| 字段命名 | 一律 snake_case（与 Node `request` 一致）。Node 内部 camelCase 只在其自身 API 上出现，不经由本服务 |
+| 编码 | 双方都是 UTF-8；Windows Git Bash 下 `curl -d '中文'` 会按 GBK 发送，是终端问题 |
+
+### 联调自测
+
+两个服务都起来后，跑一遍真机链路（不依赖 pytest / requests）：
+
+```bash
+# 终端 1：本服务
+uv run uvicorn src.main:app --host 127.0.0.1 --port 8000
+# 终端 2：Node 后端
+pnpm run dev:node
+# 终端 3：Node 产参 → Python 求解 + client 4 条路径
+python scripts/e2e_node_live.py
+```
+
+`scripts/e2e_node_live.py` 覆盖：两侧健康检查 → `nl/parse` 出参原样转发 `/paths/solve`
+→ `allocate` / `adaptability` / `risk` / `paths` 四条 client 路径，退出码 0 即全通。
+
+空域链路另有一支自测（需要先建好空域模型，见 [空域模型](#空域模型三维障碍空间)）：
+
+```bash
+python scripts/e2e_airspace_plan.py                    # 默认 8 m AGL / 3 m 栅格
+python scripts/e2e_airspace_plan.py --alt 12 --grid 2  # 换个高度切片再跑
+```
+
+它跑的是 **DB(PostGIS) → Node(:3000) → Python(:8000)**：Node 从库里取建筑圆覆盖、
+组装 payload 调 `/paths/plan`、把航点回填经纬度；随后脚本查 `path_plans` 确认落库，
+并用**真实建筑足迹**（不是圆）复核航线是否压到高于飞行高度的建筑、给出最小净空。
+
+自然语言分配链路另有一支：
+
+```bash
+python scripts/e2e_nl_allocate.py          # 中文指令 → Node /nl/parse → /tasks/allocate
+python scripts/e2e_nl_allocate.py --skip-llm   # 只查端点存活，不消耗 token
+```
+
+它验证 Node 解析出的报文**确实能被本服务 /tasks/allocate 接受**：坐标注入生效、
+估计代价非零（否则说明任务都落在原点）、算法推导与 `algorithm_used` 一致。
+
+联调最容易卡住的三处（都已实测踩过）：
+
+| 现象 | 原因 | 处理 |
+|------|------|------|
+| `nl/parse` 返回 `uavs: []`，转发求解端点（`/tasks/allocate`、`/paths/solve`）得 422 | Node 的 `ResourceRepo` 读 `uavs` 表失败（库没起 / `DATABASE_URL` 口令错）被静默吞成空池，仅服务端日志留一行 `读 uavs 失败` | 对齐 `DATABASE_URL` 与 `UAV_DATABASE_URL` 的主机/口令（两者是不同驱动，但必须指向同一实例同一账号） |
+| `/paths/plan` 报 500 `got multiple values for keyword argument 'grid_resolution'` | `params` 与顶层字段同名被 `**` 展开两次 | 已修：`services/route_planning` 合并后让顶层字段优先；回归用例 `test_plan_path_tolerates_duplicate_kwargs_*` |
+| 大种群的 `/solve` 在 Node 侧 `The operation was aborted` | Node client 写死 10s | 调大 Node 侧 timeout，或设 `time_budget_ms` 触发 R4 降级 |
+
+## 空域模型（三维障碍空间）
+
+把矢量建筑轮廓 + 高度变成规划器可消费的障碍空间，落在 `st_risk` 的四张表里。
+
+> **没有对应的对外 HTTP 接口。** 空域建模结果只做两件事：
+> ① 本服务运算 —— `POST /paths/plan` 带 `model_id` 时自己从库里取障碍圆；
+> ② 前端展示 —— 由 Node 直读 PostGIS（`node-backend/src/modules/airspace`）出图。
+> Python 侧不要新增 `/airspace/*` 端点，这不是 6 大业务模块之一。
+
+| 表 | 内容 | 谁来写 |
+|----|------|--------|
+| `airspace_models` | 模型元数据：EPSG、局部原点、范围、统计量、各高度切片障碍数 | 建模脚本 |
+| `airspace_obstacles` | 逐栋建筑：足迹（4326 + UTM46N）、顶高、等面积半径 | 建模脚本 |
+| `airspace_cells` | 25 m 规则格网高度场（最大顶高 + 建筑覆盖率） | 建模脚本 |
+| `airspace_obstacle_circles` | **规划用保守圆覆盖**：每栋建筑拆成若干圆，圆的并集包含整块足迹 | 建模脚本 |
+
+### 建模与入库
+
+```bash
+python scripts/build_airspace_lhasa.py   --geojson "D:/西藏/输出_v3/geojson/拉萨市_建筑高度v2.geojson"   --model-id lhasa_osm_v2
+```
+
+数据源是**纯 OSM 轮廓**（9468 栋，不含高德瓦片补充）。脚本幂等：同一 `model_id`
+重跑会级联删除旧数据。当前产物：
+
+| 指标 | 值 |
+|------|-----|
+| 障碍物 | 9468 栋 / 足迹 5.91 km² |
+| 高度 | max 46.7 m，p50 6.0 m，p95 9.0 m（低层为主） |
+| 格网高度场 | 29113 格 @ 25 m（平均覆盖率 0.32） |
+| 规划圆覆盖 | 77662 个（平均 8.2 圆/栋） |
+| 高度切片（≥N m 的障碍数） | 6 m: 8529 / 9 m: 3624 / 12 m: 365 / 15 m: 200 / 20 m: 76 / 30 m: 2 |
+
+### 三个必须知道的设计取舍
+
+1. **局部米制坐标系 EPSG:32646（UTM 46N），原点 91.13E/29.65N**。
+   不用 EPSG:3857 —— 29.6°N 处面积放大 1.32 倍，半径会系统性偏大。
+2. **一栋建筑 = 多个圆，不是一个大圆**。规划器只认「圆心 + 半径」。最初用等面积
+   单圆，实测 2.4 km 航线上有 11 处航段擦过建筑角部（等面积圆覆盖不了狭长建筑）；
+   改为按足迹生成的格网圆覆盖后降为 0（仅剩低于飞行高度的建筑被正常飞越）。
+   `radius_m` 列保留单圆估算值，但**不要拿它出航线**。
+3. **高度基准是地面 0（AGL），没有地形**。`st_risk.dem` 是空表且未装
+   `postgis_raster`，所以 `top_m` 不含海拔。坡度敏感的航线需要另接 DEM。
+
+### 规划接口的语义
+
+Python 侧参数是 snake_case（`model_id` / `flight_altitude` / `radius_scale` /
+`search_margin`），Node 侧是 camelCase，映射在 Node 的 `airspace.service.ts` 里。
+
+- `flight_altitude` 是**高度切片**：只有 `height_m >= flight_altitude` 的建筑构成障碍，
+  低于它的建筑被飞越（这是低空城市航线的正常语义，不是碰撞）。
+- 障碍物按「起终点包络外扩 `search_margin`」裁剪，超出上限直接 400 而不是静默截断。
+- A* 无解时会退化成两点直连（历史行为），带 `model_id` 的请求用 `is_path_clear`
+  沿航段复核，穿障碍就返回 422 并提示「起终点是否落在建筑内」。
+- `radius_scale`（Node 默认 1.2，Python 默认 1.0）是障碍圆膨胀系数：
+  1.0 = 只用足迹覆盖圆（净空 1.6 m），1.2 → 3.7 m，1.4 → 8.5 m 但航程多 24%。
+  实测数据见下。
+
+### 实测（拉萨老城 2.4 km 航线，8 m AGL）
+
+| 参数 | 障碍建筑 | 航程 | 相对直线 | 真实最小净空 |
+|------|---------|------|---------|------------|
+| 单圆等面积（旧） | 528 | 2388 m | +7.9% | **0 m，11 处擦角** |
+| 圆覆盖 + `radiusScale=1.0` | 550 | 2457 m | +11.0% | 1.59 m |
+| 圆覆盖 + `radiusScale=1.2`（默认） | 550 | 2462 m | +11.2% | 3.71 m |
+| 圆覆盖 + `radiusScale=1.4` | 550 | 2745 m | +24.0% | 8.54 m |
+| 同上但 `flightAltitude=12` | 73 | 2388 m | +7.9% | 8.24 m |
+
+航线剖面（建筑按是否高于飞行高度分色，红线为规划结果）：
+`docs/figures/lhasa_airspace_route.png`
 
 ## ORM 模型
+
 
 共 10 张表，表结构全部由 Alembic 迁移管理（见下方「数据库」）。
 
@@ -460,6 +649,10 @@ async def evaluate_adaptability(req: AdaptabilityRequest) -> AdaptabilityRespons
 # api/v1/api.py
 api_v1_router.include_router(adapt_router, prefix="/adaptability", tags=["② 任务适配评估"])
 ```
+
+> **业务模块固定 6 个（①~⑥），不要新增编号栏目。** 新能力挂到已有模块下 ——
+> 统筹求解就是挂在 ⑤ 航线规划（`POST /paths/solve`）。空域建模是反面例子：
+> 数据只落库，由 ⑤ 的 `model_id` 模式消费，不对外开口子。
 
 ### Step 7 — 编写测试
 

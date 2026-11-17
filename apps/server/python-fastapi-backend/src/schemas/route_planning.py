@@ -6,7 +6,11 @@ from src.domain.models import Position, Obstacle, PathPlan
 
 
 class PlanRequest(BaseModel):
-    """航线规划请求"""
+    """航线规划请求
+
+    障碍物两种来源：调用方直接传 `obstacles`（Node 走的这条），
+    或传 `model_id` 让本服务从库里的空域模型取（Python 内部运算）。
+    """
     uav_id: str
     task_id: str
     start: Position
@@ -19,6 +23,21 @@ class PlanRequest(BaseModel):
     bounds: dict | None = Field(
         default=None,
         description="规划区域边界 {x_min, x_max, y_min, y_max}",
+    )
+
+    # ── 空域模型模式（给了 model_id 就忽略 obstacles / bounds）──
+    model_id: str | None = Field(
+        default=None,
+        description="空域模型 id；给定时从库取障碍圆覆盖并自动定包络",
+    )
+    flight_altitude: float | None = Field(
+        default=None, gt=0, description="飞行高度 AGL；只把高于它的建筑当障碍"
+    )
+    radius_scale: float = Field(
+        default=1.0, gt=0, le=3, description="障碍圆半径放大系数（库里的圆已保守）"
+    )
+    search_margin: float = Field(
+        default=100.0, gt=0, description="model_id 模式下起终点包络外扩（米）"
     )
 
 
