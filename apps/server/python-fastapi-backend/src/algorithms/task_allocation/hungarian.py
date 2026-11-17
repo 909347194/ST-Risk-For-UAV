@@ -44,13 +44,36 @@ def _hungarian_solve(cost_matrix: list[list[float]]) -> list[tuple[int, int]]:
 
 
 def hungarian_allocate(
-    uavs: list[UAV], tasks: list[Task], **kwargs
+    uavs: list[UAV],
+    tasks: list[Task],
+    cost_matrix: list[list[float]] | None = None,
+    **kwargs,
 ) -> tuple[list[TaskAllocation], list[str]]:
-    """使用匈牙利算法进行任务分配"""
+    """使用匈牙利算法进行任务分配
+
+    cost_matrix: 可选外部代价矩阵 (len(uavs) × len(tasks)),缺省自建
+    (距离 × 优先级权重)。统筹器经此注入能力预过滤矩阵,INF 表示不可行。
+    """
+    if cost_matrix is not None:
+        if not isinstance(cost_matrix, list) or len(cost_matrix) != len(uavs):
+            raise ValueError(
+                f"cost_matrix 必须为 {len(uavs)}×{len(tasks)} 矩阵，当前行数: {len(cost_matrix) if isinstance(cost_matrix, list) else '非列表'}"
+            )
+        for i, row in enumerate(cost_matrix):
+            if not isinstance(row, list) or len(row) != len(tasks):
+                raise ValueError(
+                    f"cost_matrix 第 {i} 行必须为长度 {len(tasks)} 的列表，当前: {len(row) if isinstance(row, list) else '非列表'}"
+                )
+            for v in row:
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    # 端点契约要求 ValueError(映射 400),非 TypeError(500)
+                    raise ValueError(f"cost_matrix 元素必须为数值，当前: {v!r}")  # noqa: TRY004
+
     if not uavs or not tasks:
         return [], [t.id for t in tasks]
 
-    cost_matrix = _build_cost_matrix(uavs, tasks)
+    if cost_matrix is None:
+        cost_matrix = _build_cost_matrix(uavs, tasks)
     assignment = _hungarian_solve(cost_matrix)
 
     allocations = []
