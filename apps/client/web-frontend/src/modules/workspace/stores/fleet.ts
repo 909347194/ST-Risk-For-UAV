@@ -70,11 +70,26 @@ export const useFleetStore = defineStore('workspace-fleet', () => {
     loading.value = true;
     error.value = '';
     try {
-      await checkHealth();
-      if (nodeOnline.value) await loadModels(preferredModel);
-      if (pythonOnline.value) await loadUavs();
-    } catch (err) {
-      error.value = errorText(err);
+      // 后端冷启动/瞬时超时会让首屏“未加载”，这里自动重试三轮
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await checkHealth();
+        if (nodeOnline.value && !model.value) {
+          try {
+            await loadModels(preferredModel);
+          } catch (err) {
+            error.value = errorText(err);
+          }
+        }
+        if (pythonOnline.value && uavs.value.length === 0) {
+          try {
+            await loadUavs();
+          } catch (err) {
+            error.value = errorText(err);
+          }
+        }
+        if (model.value && uavs.value.length > 0) break;
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 1500));
+      }
     } finally {
       loading.value = false;
     }
