@@ -1,0 +1,28 @@
+[
+ {
+  "id": 1,
+  "nest_id": 1,
+  "name": "uav-lh-01",
+  "lon": 91.1140516,
+  "lat": 29.6572007,
+  "z_abs": 3680.3,
+  "speed": 12.0,
+  "max_payload": 2.5,
+  "battery": 480.0,
+  "status": "IDLE",
+  "snap_m": 0.0
+ },
+ {
+  "id": 2,
+  "nest_id": 2,
+  "name": "uav-lh-02",
+  "lon": 91.1343352,
+  "lat": 29.6500365,
+  "z_abs": 3665.6,
+  "speed": 12.0,
+  "max_payload": 2.5,
+  "battery": 480.0,
+  "status": "IDLE",
+  "snap_m": 10.0
+ }
+]

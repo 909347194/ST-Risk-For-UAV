@@ -1,0 +1,39 @@
+{
+ "type": "FeatureCollection",
+ "features": [
+  {
+   "type": "Feature",
+   "properties": {
+    "name": "拉萨城关区运营区",
+    "world_id": "lhasa_chengguan"
+   },
+   "geometry": {
+    "type": "Polygon",
+    "coordinates": [
+     [
+      [
+       91.04,
+       29.605
+      ],
+      [
+       91.175,
+       29.605
+      ],
+      [
+       91.175,
+       29.71
+      ],
+      [
+       91.04,
+       29.71
+      ],
+      [
+       91.04,
+       29.605
+      ]
+     ]
+    ]
+   }
+  }
+ ]
+}

@@ -6,12 +6,13 @@
 供本服务运算、由 Node 读库给前端展示。
 """
 
+import asyncio
 import time
 
 from fastapi import APIRouter, HTTPException
 
 from src.api.v1.endpoints._persist import result_repo
-from src.domain.exceptions import AlgorithmNotFoundError
+from src.domain.exceptions import AlgorithmNotFoundError, PathPlanningInfeasible
 from src.domain.models import Obstacle
 from src.repositories.factory import get_airspace_repository
 from src.schemas.route_planning import PlanRequest, PlanResponse
@@ -67,7 +68,9 @@ async def plan_path(req: PlanRequest) -> PlanResponse:
 
     started = time.perf_counter()
     try:
-        plan = service.plan_path(
+        # pp1（RRT + NLP）是同步重计算（0.5–3.5 s），丢线程池，别堵事件循环
+        plan = await asyncio.to_thread(
+            service.plan_path,
             uav_id=req.uav_id,
             task_id=req.task_id,
             start=req.start,
@@ -79,11 +82,13 @@ async def plan_path(req: PlanRequest) -> PlanResponse:
             grid_resolution=req.grid_resolution,
             bounds=bounds,
         )
-    # 算法不存在、算法参数非法（如 bounds 缺键/非数值）— 均为客户端错误
+    # 算法不存在、参数非法 → 400；几何不可行按库的失败码分流（端点 400 / 走廊 422 / 求解器缺陷 500）
+    except PathPlanningInfeasible as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e)) from e
     except (AlgorithmNotFoundError, ValueError) as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
-    # A* 无解时会退化成两点直连 —— 库模式必须复核，否则穿楼直线会被当成有效航线
+    # 库模式再独立复核一遍：调用方的"能不能飞"结论不依赖规划器内部状态
     if req.model_id and not airspace_service.plan_is_clear(plan, obstacles):
         raise HTTPException(
             status_code=422,

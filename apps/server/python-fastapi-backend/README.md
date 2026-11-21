@@ -16,7 +16,11 @@
 
 ## 快速开始
 
-以下命令均在 `apps/server/python-fastapi-backend/` 目录下执行（`src.main` 使用绝对导入 `from src...`，在别的目录启动会 `ModuleNotFoundError`）。先 `uv venv` 建虚拟环境（生成 `.venv`）；激活后（Windows: `.venv\Scripts\activate`；POSIX: `source .venv/bin/activate`）可直接用 `uvicorn` / `pytest` / `ruff` / `alembic`；未激活时，把 `uvicorn` / `pytest` / `ruff` / `alembic` 换成 `.venv/Scripts/python.exe -m ...`（Windows）或 `.venv/bin/python -m ...`（POSIX）。
+以下命令均在 `apps/server/python-fastapi-backend/` 目录下执行（`src.main` 使用绝对导入 `from src...`，在别的目录启动会 `ModuleNotFoundError`）。
+
+**统一用项目 uv 环境**：所有 Python 命令写成 `uv run --no-sync python ...`（`--no-sync` 直接复用已装好的 `.venv`；不加会按 `uv.lock` 去 GitHub 拉 wheel，受限网络会失败）。**不要用 conda 或裸 `python`** —— 裸 `python` 会落到系统解释器，缺 `path_planning1` / `scene_io` / `geopandas` 等依赖。
+
+激活 venv 后（Windows: `.venv\Scripts\activate`；POSIX: `source .venv/bin/activate`）可直接用 `uvicorn` / `pytest` / `ruff` / `alembic`；未激活时换成 `uv run --no-sync python -m ...`。
 
 ```bash
 # 建虚拟环境（uv 0.12.x 下 uv sync 不可用，见下）
@@ -42,6 +46,33 @@ ruff format src/
 ```
 
 数据库迁移见下方「数据库」一节。服务启动后访问 http://localhost:8000/docs 查看 Swagger 文档。
+
+## 数据目录与全流程（拉萨）
+
+`data/` 按 `docs/数据准备与处理.md` 的规范组织，世界与任务包分开；拉萨城关区
+（13.1 × 11.6 km，10869 栋建筑 + ASTER DEM）已经建好，说明见
+[`data/README.md`](data/README.md)。
+
+```bash
+# 世界（region / building / dem / world.json）——被 gitignore，用脚本重建
+uv run --no-sync python -c "import scene_io; print(scene_io.load_world('data/worlds/lhasa_chengguan').frame_hash)"
+
+# 全流程：自然语言 → 任务分配 → 航线规划（需 Node 3000 + 本服务 8000）
+uv run --no-sync python scripts/run_lhasa_pipeline.py
+uv run --no-sync python scripts/run_lhasa_pipeline.py --instruction "派两架无人机去大昭寺和八廓街巡检" --algorithm de
+```
+
+流水线各步与产物：`nl/parse`（Node）→ pois 地名匹配 → `data/missions/<id>/`（`scene_io.load_mission`
+校验）→ `/tasks/allocate`（自研算法）→ `path_planning1` 逐段规划（真实建筑 + DEM）→
+`data/results/<id>/run.json`。三条坐标口径（经纬度 / world ENU / 系统 ENU）的差别见数据目录说明，
+**不要混用**。
+
+`pois` 没命中的地名会走百度地理编码兜底（`BAIDU_MAP_AK` 或 `BAIDU_MAP_AUTH_TOKEN`），
+坐标纠偏成 WGS84，并用 `confidence`/`level`/运营区包络过滤伪命中；关掉用 `--no-geocode`，
+细节见 [`data/README.md`](data/README.md)。
+
+**手动跑全流程的分步操作（含三个进程、验证命令、排错表）见
+[`docs/run-full-pipeline.md`](docs/run-full-pipeline.md)。**
 
 ## 架构
 
@@ -146,8 +177,8 @@ src/
 ├── algorithms/                        # 算法层（可插拔注册表）
 │   ├── registry.py                    #   统一注册表
 │   ├── path_planning/
-│   │   ├── astar.py                   #   A* 栅格搜索
-│   │   └── rrt.py                     #   快速随机树
+│   │   ├── pp1_adapter.py             #   path_planning1 适配层（RRT + NLP 轨迹优化）
+│   │   └── clearance.py               #   航段净空复核（圆形障碍）
 │   └── task_allocation/
 │       ├── hungarian.py               #   匈牙利算法
 │       ├── auction.py                 #   拍卖算法
@@ -249,6 +280,54 @@ src/
 （`strategy_report` 会说明走了哪条规则）。契约详见
 [与 Node 后端对接](#与-node-后端对接)。
 
+#### 规划引擎：`path_planning1`（`pp1`）
+
+算法已换成外部库 `uav-path-planning1`（wheel 依赖写在 `pyproject.toml`）：
+**RRT 初始化 + 连续轨迹优化（最短飞行时间）**，带净空与真高带约束。
+`src/algorithms/path_planning/pp1_adapter.py` 只做翻译，不改算法：
+
+| 本服务的入参 | 库的世界模型 |
+|---|---|
+| `bounds` / 起终点包络 | `region.geojson`（库的 ENU 原点是这个 bbox 左下角） |
+| 每个 `Obstacle`（圆心 + 半径） | 外接 12 边形建筑，`Height=500 m` ⇒ 只能绕飞，不能越过（>64 个圆时先求并集） |
+| 请求的 `z` | 库的**绝对高程**（`with_dem=false` ⇒ 地面 0 ⇒ 绝对 z 即真高） |
+| `algorithm` | `pp1` 为规范名；`astar` / `rrt` 保留为**兼容别名**，执行体都是库引擎 |
+
+口径按库的 v0.4.0 使用说明对齐（改接口前先看这几条）：
+
+- **z 只有一种，绝对高程**：`z > 0` 原样传给库；落在真高带 `[agl_min_m, agl_max_m]`（默认
+  10–120 m）外就返回 `400 out_of_flight_band`，**不静默抬高**。`z <= 0` 表示调用方没指定高度，
+  按 30 m 真高补（本服务 `Position.z` 默认 0，Node 传来的也常是 0）。
+- **回执分三态**：正常（有 `trajectory`）/ 降级（`degraded=true`，只有几何折线，时长不可信）/
+  不可行（HTTP 4xx/5xx + `failure_code`）。降级是 `200`，别当成失败。
+- **距离与时长以库为准**：`plan.total_distance = metrics.length_m`、
+  `plan.estimated_time = metrics.duration_s`，不再拿 `length/speed` 重算
+  （文档明确短航段的爬升会被低估）。`metrics` 里还有 `min_clearance_m` / `params_hash` /
+  `dataset_digest` / `warnings`。
+- **失败码 → HTTP**：端点类（`out_of_flight_band` / `start_or_goal_blocked` /
+  `endpoint_in_nofly` / `outside_world` / `od_too_long`）→ **400**（改点就能解决）；
+  走廊类（`rrt_no_path` / `roi_no_path`）→ **422**（几何上确实无解）；
+  `path_clearance_violated` → **500**（求解器缺陷，别重试，带 OD + `params_hash` 上报）。
+- **参数**：`params` 既认库的原生键（`roi.*` / `spacing_m` / `agl_*` / `seed` /
+  `vehicle.*` / `planner.*`，可嵌套），也认旧名 `grid_resolution`、`search_margin`、
+  `max_iterations`、`step_size`；**拼错直接 400**，库的报错会列出可用键。
+  顶层 `grid_resolution` 不传就用库默认 `[4, 4, 2] m`（传 1.0 会慢一个数量级）。
+- **走廊半宽**：调用方给了 `roi.half_width_m` 或 `roi.width_ratio` 就听它；都没给才按
+  "离基线最远的障碍 + 余量"自动算，绕行空间不够时 `roi_no_path`。
+- **大规模障碍**：`model_id` 模式下 2.4 km 航线实测 7.7 万个圆（一栋楼被拆成 ~8 个圆）。
+  障碍数 > 64 时先用 shapely 求并集再写成建筑，把同楼的圆合成一块，避免库装载爆炸；
+  2000 圆实测 1.5 s（建世界 + 规划）。并集只取外环，空洞会被填上——保守方向。
+- **`ctx` 复用**：库文档要求"`ctx` 建一次、`plan` 每段一次"。适配层按
+  **区域 + 障碍 + 参数**做 8 条 LRU 缓存（`pp1_adapter.cache_info()` 可看命中率），
+  同一 `bounds` + 同一障碍集合的连续请求直接复用；参数一改就重建。
+- **为什么用 `on_demand`**：本服务的"世界"由每条请求的障碍合成，没有稳定城市数据集可
+  预建全域场（文档的生产模式 `startup` 要 120 s 建场 + 1.15 GB 产物）。
+- **耗时**：单航段 0.4–3.5 s（不可行时最慢）。端点用 `asyncio.to_thread` 跑，不堵事件循环；
+  同一 `ctx` 上加了锁串行求解。Node 侧 10 s 超时够用，但别把它当毫秒级接口。
+- **并发**：库建议进程池（求解单核密集）。当前是单进程 + 每 `ctx` 一把锁，够单机联调；
+  多机并发压测前应先上进程池或独立 worker。
+
+
 ### ⑥ 飞行监控 (`/monitoring`)
 
 | 方法 | 路径 | 说明 |
@@ -323,7 +402,7 @@ uv run uvicorn src.main:app --host 127.0.0.1 --port 8000
 # 终端 2：Node 后端
 pnpm run dev:node
 # 终端 3：Node 产参 → Python 求解 + client 4 条路径
-python scripts/e2e_node_live.py
+uv run --no-sync python scripts/e2e_node_live.py
 ```
 
 `scripts/e2e_node_live.py` 覆盖：两侧健康检查 → `nl/parse` 出参原样转发 `/paths/solve`
@@ -332,8 +411,8 @@ python scripts/e2e_node_live.py
 空域链路另有一支自测（需要先建好空域模型，见 [空域模型](#空域模型三维障碍空间)）：
 
 ```bash
-python scripts/e2e_airspace_plan.py                    # 默认 8 m AGL / 3 m 栅格
-python scripts/e2e_airspace_plan.py --alt 12 --grid 2  # 换个高度切片再跑
+uv run --no-sync python scripts/e2e_airspace_plan.py                    # 默认 8 m AGL / 3 m 栅格
+uv run --no-sync python scripts/e2e_airspace_plan.py --alt 12 --grid 2  # 换个高度切片再跑
 ```
 
 它跑的是 **DB(PostGIS) → Node(:3000) → Python(:8000)**：Node 从库里取建筑圆覆盖、
@@ -343,8 +422,8 @@ python scripts/e2e_airspace_plan.py --alt 12 --grid 2  # 换个高度切片再�
 自然语言分配链路另有一支：
 
 ```bash
-python scripts/e2e_nl_allocate.py          # 中文指令 → Node /nl/parse → /tasks/allocate
-python scripts/e2e_nl_allocate.py --skip-llm   # 只查端点存活，不消耗 token
+uv run --no-sync python scripts/e2e_nl_allocate.py          # 中文指令 → Node /nl/parse → /tasks/allocate
+uv run --no-sync python scripts/e2e_nl_allocate.py --skip-llm   # 只查端点存活，不消耗 token
 ```
 
 它验证 Node 解析出的报文**确实能被本服务 /tasks/allocate 接受**：坐标注入生效、
@@ -377,7 +456,7 @@ python scripts/e2e_nl_allocate.py --skip-llm   # 只查端点存活，不消耗 
 ### 建模与入库
 
 ```bash
-python scripts/build_airspace_lhasa.py   --geojson "D:/西藏/输出_v3/geojson/拉萨市_建筑高度v2.geojson"   --model-id lhasa_osm_v2
+uv run --no-sync python scripts/build_airspace_lhasa.py   --geojson "D:/西藏/输出_v3/geojson/拉萨市_建筑高度v2.geojson"   --model-id lhasa_osm_v2
 ```
 
 数据源是**纯 OSM 轮廓**（9468 栋，不含高德瓦片补充）。脚本幂等：同一 `model_id`
@@ -410,8 +489,8 @@ Python 侧参数是 snake_case（`model_id` / `flight_altitude` / `radius_scale`
 - `flight_altitude` 是**高度切片**：只有 `height_m >= flight_altitude` 的建筑构成障碍，
   低于它的建筑被飞越（这是低空城市航线的正常语义，不是碰撞）。
 - 障碍物按「起终点包络外扩 `search_margin`」裁剪，超出上限直接 400 而不是静默截断。
-- A* 无解时会退化成两点直连（历史行为），带 `model_id` 的请求用 `is_path_clear`
-  沿航段复核，穿障碍就返回 422 并提示「起终点是否落在建筑内」。
+- 规划由 `pp1` 引擎执行（起终点净空不足会直接 400）；带 `model_id` 的请求仍会用
+  `is_path_clear` 沿航段独立复核一遍，穿障碍就返回 422 并提示「起终点是否落在建筑内」。
 - `radius_scale`（Node 默认 1.2，Python 默认 1.0）是障碍圆膨胀系数：
   1.0 = 只用足迹覆盖圆（净空 1.6 m），1.2 → 3.7 m，1.4 → 8.5 m 但航程多 24%。
   实测数据见下。
@@ -446,8 +525,8 @@ Python 侧参数是 snake_case（`model_id` / `flight_altitude` / `radius_scale`
 ### 灌库
 
 ```bash
-python scripts/seed_pois_lhasa.py            # 幂等：先清空再写
-python scripts/seed_pois_lhasa.py --dry-run  # 只统计不写库，看覆盖度抽查
+uv run --no-sync python scripts/seed_pois_lhasa.py            # 幂等：先清空再写
+uv run --no-sync python scripts/seed_pois_lhasa.py --dry-run  # 只统计不写库，看覆盖度抽查
 ```
 
 数据源都在本机：
@@ -478,9 +557,9 @@ core(name) = 第一个括号之前的部分，再 norm
 480~1500 Wh 电池。
 
 ```bash
-python scripts/seed_uavs_lhasa.py              # 幂等 upsert（按 id）
-python scripts/seed_uavs_lhasa.py --dry-run    # 只看选址，不写库
-python scripts/seed_uavs_lhasa.py --status in_flight   # 换状态
+uv run --no-sync python scripts/seed_uavs_lhasa.py              # 幂等 upsert（按 id）
+uv run --no-sync python scripts/seed_uavs_lhasa.py --dry-run    # 只看选址，不写库
+uv run --no-sync python scripts/seed_uavs_lhasa.py --status in_flight   # 换状态
 ```
 
 两个必须知道的口径：
@@ -596,12 +675,16 @@ erDiagram
 
 | 类别 | 算法 | 说明 | 适用场景 |
 |------|------|------|----------|
-| 路径规划 | `astar` | A* 栅格搜索 | 静态已知环境，最优路径 |
-| 路径规划 | `rrt` | 快速随机树 | 复杂障碍物环境，高维空间 |
+| 路径规划 | `pp1` | RRT 初始化 + 连续轨迹优化（path_planning1 库） | 静态障碍（建筑/禁飞区），最短飞行时间 |
+| 路径规划 | `astar` / `rrt` | **兼容别名**，执行体是 `pp1`（旧实现已删除） | 只为兼容旧调用 |
 | 任务分配 | `hungarian` | 匈牙利算法 | 最优一对一匹配，小规模 |
 | 任务分配 | `auction` | 拍卖算法 | 分布式竞价，大规模动态场景 |
+| 任务分配 | `de` | 离散差分进化 | 多机多任务，多约束场景 |
+| 任务分配 | `cw` | Clarke-Wright 节约算法 | 构造启发式，多机多任务初始解 / DE 热启动 |
 
-算法通过 `algorithms/registry.py` 统一注册，可插拔扩展。
+任务分配仍是本项目自研实现（`algorithms/task_allocation/`），没有依赖外部库；
+外部库 `uav-path-planning1` 只提供路径规划。算法通过 `algorithms/registry.py`
+统一注册，可插拔扩展。
 
 ## 开发新接口
 
@@ -748,19 +831,6 @@ uvicorn src.main:app --reload --host 0.0.0.0 --port 8000
 | 6 | `api/v1/api.py` | 修改 — 注册路由 |
 | 7 | `tests/test_task_adaptability.py` | 新增 — 测试用例 |
 
----
-
-## 内置算法
-
-| 类别 | 算法 | 说明 | 适用场景 |
-|------|------|------|----------|
-| 路径规划 | `astar` | A* 栅格搜索 | 静态已知环境，最优路径 |
-| 路径规划 | `rrt` | 快速随机树 | 复杂障碍物环境，高维空间 |
-| 任务分配 | `hungarian` | 匈牙利算法 | 最优一对一匹配，小规模 |
-| 任务分配 | `auction` | 拍卖算法 | 分布式竞价，大规模动态场景 |
-| 任务分配 | `de` | 离散差分进化 | 多机多任务，多约束场景 |
-| 任务分配 | `cw` | Clarke-Wright 节约算法 | 构造启发式，多机多任务初始解 / DE 热启动 |
-
 ## 配置
 
 通过环境变量或 `.env` 文件配置，前缀 `UAV_`：
@@ -826,6 +896,10 @@ alembic downgrade -1
 - geoalchemy2 ≥ 0.15（PostGIS）
 - pgvector ≥ 0.3（向量搜索）
 - alembic ≥ 1.14
+- `uav-path-planning1[nlp]` — **路径规划引擎**（`pyproject.toml` 里以 wheel URL 声明，
+  来自 `06project-for-uav` v0.4.0 release）；附带 casadi / shapely / scipy / pyshp / pillow
+- 任务分配（`hungarian` / `auction` / `de` / `cw`）是**本仓库自研实现**，不依赖外部库；
+  `uav-task-allocation1`、`uav-scene-io` 未接入，也不需要安装
 
 ### 开发
 

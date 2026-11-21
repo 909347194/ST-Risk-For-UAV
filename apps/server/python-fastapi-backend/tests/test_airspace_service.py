@@ -1,6 +1,6 @@
 """空域模型服务层测试 —— 纯数据转换与规划约束，不连库"""
 
-from src.algorithms.path_planning.astar import is_path_clear
+from src.algorithms.path_planning.clearance import is_path_clear
 from src.domain.models import Obstacle, Position
 from src.services import airspace
 from src.services.route_planning import plan_path
@@ -22,38 +22,41 @@ def test_circles_to_obstacles_keeps_radius_and_top():
     assert obstacles[0].center == Position(x=1.0, y=2.0, z=9.0)
 
 
-def test_astar_detours_around_obstacle_and_path_is_clear():
-    obstacle = Obstacle(center=Position(x=5, y=0), radius=2.0)
+def test_planner_detours_around_obstacle_and_path_is_clear():
+    """pp1 引擎：绕开障碍后的航段必须通过独立净空复核
+
+    库的净空闸是 5 m（vehicle.clearance_m）+ 栅格容差，所以障碍到起终点
+    至少留出这段距离——旧 A* 只判"点是否在圆内"，几何可以贴得更近。
+    """
+    obstacle = Obstacle(center=Position(x=20, y=0), radius=3.0)
     plan = plan_path(
         uav_id="u", task_id="t",
-        start=Position(x=0, y=0), goal=Position(x=10, y=0),
-        obstacles=[obstacle], algorithm="astar", grid_resolution=1.0,
-        bounds={"x_min": -5, "x_max": 15, "y_min": -10, "y_max": 10},
+        start=Position(x=0, y=0), goal=Position(x=40, y=0),
+        obstacles=[obstacle], algorithm="pp1", grid_resolution=1.0,
+        bounds={"x_min": -10, "x_max": 50, "y_min": -40, "y_max": 40},
     )
     assert len(plan.waypoints) > 2
     assert is_path_clear(plan.waypoints, [obstacle])
-    assert plan.total_distance > 10
+    assert plan.total_distance > 40
 
 
-def test_astar_does_not_cut_between_diagonally_free_cells():
-    """相邻格点都在圆外、但连线穿圆 —— 必须被航段采样拦下"""
-    obstacle = Obstacle(center=Position(x=1.0, y=1.0), radius=0.9)
+def test_planner_returns_altitude_inside_flight_band():
+    """请求 z=0，但库的飞行带是真高 10–120 m：输出航点应被抬进带内"""
     plan = plan_path(
         uav_id="u", task_id="t",
-        start=Position(x=0, y=0), goal=Position(x=2, y=2),
-        obstacles=[obstacle], algorithm="astar", grid_resolution=1.0,
-        bounds={"x_min": -5, "x_max": 5, "y_min": -5, "y_max": 5},
+        start=Position(x=0, y=0), goal=Position(x=60, y=0),
+        obstacles=[], algorithm="pp1",
     )
-    # 直连 (0,0)->(2,2) 会穿过圆；结果要么绕开，要么被判定为不通
-    if len(plan.waypoints) > 2:
-        assert is_path_clear(plan.waypoints, [obstacle])
+    zs = [wp.position.z for wp in plan.waypoints]
+
+    assert zs and all(10.0 - 1e-6 <= z <= 120.0 + 1e-6 for z in zs)
 
 
 def test_is_path_clear_rejects_straight_line_through_obstacle():
-    obstacle = Obstacle(center=Position(x=5, y=0), radius=1.0)
+    obstacle = Obstacle(center=Position(x=30, y=0), radius=1.0)
     straight = plan_path(
         uav_id="u", task_id="t",
-        start=Position(x=0, y=0), goal=Position(x=10, y=0),
-        obstacles=[], algorithm="astar", grid_resolution=1.0,
+        start=Position(x=0, y=0), goal=Position(x=60, y=0),
+        obstacles=[], algorithm="pp1",
     )
     assert not is_path_clear(straight.waypoints, [obstacle])

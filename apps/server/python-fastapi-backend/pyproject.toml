@@ -15,6 +15,8 @@ dependencies = [
     "pgvector>=0.3.0",
     "alembic>=1.14.0",
     "numpy>=1.26",
+    # 航线规划算法（RRT 初始化 + 连续轨迹优化）；[nlp] 额外拉 casadi
+    "uav-path-planning1[nlp] @ https://github.com/909347194/06project-for-uav/releases/download/v0.4.0/uav_path_planning1-0.4.0-py3-none-any.whl",
 ]
 
 [project.optional-dependencies]
@@ -23,6 +25,15 @@ dev = [
     "pytest-asyncio>=0.24",
     "httpx>=0.27",
     "ruff>=0.5",
+]
+#: 建世界 / 读 DEM / 坐标转换（scripts/build_world_lhasa.py）。
+#: uv.lock 指向 GitHub release，受限网络下 `uv sync` 会失败；直接装进现有 venv：
+#:   uv pip install geopandas rasterio pyogrio pyproj --index-url https://pypi.tuna.tsinghua.edu.cn/simple
+geo = [
+    "geopandas>=1.0",
+    "rasterio>=1.4",
+    "pyogrio>=0.10",
+    "pyproj>=3.6",
 ]
 
 [project.scripts]

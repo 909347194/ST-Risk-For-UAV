@@ -4,7 +4,7 @@
 并按起终点生成规划包络。几何运算全部在 SQL 里做，这里只做纯数据转换。
 """
 
-from src.algorithms.path_planning.astar import is_path_clear
+from src.algorithms.path_planning.clearance import is_path_clear
 from src.domain.models import Obstacle, PathPlan, Position
 
 
