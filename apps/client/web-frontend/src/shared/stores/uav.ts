@@ -1,27 +1,28 @@
-// Pinia Store — 无人机状态管理
+// Pinia Store — 无人机状态管理（统一走 Python 资源模块）
 
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
-import type { UAV } from '@st-risk/shared-ts';
-import { nodeApi } from '@/api';
+import type { Uav } from '@/api/types';
+import { pythonApi } from '@/api';
 
 export const useUavStore = defineStore('uav', () => {
-  const uavs = ref<UAV[]>([]);
+  const uavs = ref<Uav[]>([]);
   const loading = ref(false);
 
-  async function fetchUavs(status?: string) {
+  async function fetchUavs() {
     loading.value = true;
     try {
-      uavs.value = await nodeApi.listUavs(status);
+      const data = await pythonApi.listUavs();
+      uavs.value = data.uavs;
     } finally {
       loading.value = false;
     }
   }
 
-  async function createUav(data: Parameters<typeof nodeApi.createUav>[0]) {
-    const result = await nodeApi.createUav(data);
-    uavs.value.push(result.uav);
-    return result;
+  async function createUav(data: Parameters<typeof pythonApi.createUav>[0]) {
+    const uav = await pythonApi.createUav(data);
+    uavs.value.push(uav);
+    return uav;
   }
 
   return { uavs, loading, fetchUavs, createUav };

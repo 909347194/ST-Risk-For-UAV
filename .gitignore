@@ -54,3 +54,6 @@ postman/*
 
 # === workbuddy ===
 .workbuddy
+
+# === 对话工程空间（本地生成） ===
+spaces/

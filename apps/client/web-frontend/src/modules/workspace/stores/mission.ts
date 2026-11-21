@@ -1,0 +1,521 @@
+// 任务编排 store — 对话驱动 + 手动工具共用同一套执行逻辑
+
+import { defineStore } from 'pinia';
+import { computed, reactive, ref } from 'vue';
+import { errorText, nodeApi } from '@/api/node';
+import { pythonApi } from '@/api/python';
+import type {
+  AllocationResult,
+  ClearanceResult,
+  ParseResult,
+  PlanResult,
+  Uav,
+} from '@/api/types';
+import { useFleetStore } from './fleet';
+import { useSessionStore } from './session';
+import { localToLonLat, lonLatToLocal } from '../lib/geo';
+import { fmtDistance, fmtDuration, PRIORITY_TEXT } from '../lib/format';
+
+export type PickTarget = 'start' | 'goal' | null;
+
+export interface TaskPoint {
+  id: string;
+  name: string;
+  lon: number;
+  lat: number;
+  priority: string;
+}
+
+export interface LastAction {
+  title: string;
+  status: 'ok' | 'fail';
+  detail: string;
+  ts: string;
+}
+
+const DEFAULT_START = { lon: 91.1173563, lat: 29.6579511 };
+const DEFAULT_GOAL = { lon: 91.1313483, lat: 29.6516869 };
+
+export const useMissionStore = defineStore('workspace-mission', () => {
+  const draft = reactive({
+    start: { ...DEFAULT_START },
+    goal: { ...DEFAULT_GOAL },
+    flightAltitude: 80,
+    algorithm: 'astar' as 'astar' | 'rrt',
+    speed: 12,
+    searchMargin: 150,
+    taskId: 'task-01',
+  });
+
+  const plan = ref<PlanResult | null>(null);
+  const allocation = ref<AllocationResult | null>(null);
+  const adaptability = ref<{ results: Array<Record<string, unknown>>; best: string | null } | null>(null);
+  const risk = ref<Record<string, unknown> | null>(null);
+  const parseResult = ref<ParseResult | null>(null);
+  const taskPoints = ref<TaskPoint[]>([]);
+  const clearance = ref<ClearanceResult | null>(null);
+  const picking = ref<PickTarget>(null);
+  const busy = ref<'' | 'plan' | 'parse' | 'allocate' | 'adapt' | 'risk' | 'monitor'>('');
+  const chatBusy = ref(false);
+  const lastAction = ref<LastAction | null>(null);
+  const routeVersion = ref(0);
+  const focus = ref<{ lon: number; lat: number; alt: number; ts: number } | null>(null);
+  const mapNotice = ref('');
+
+  const canPlan = computed(() => Boolean(draft.start.lon && draft.goal.lon));
+
+  function setLastAction(title: string, status: 'ok' | 'fail', detail: string) {
+    lastAction.value = { title, status, detail, ts: new Date().toISOString() };
+  }
+
+  function selectedUavLonLat(): { lon: number; lat: number } | null {
+    const fleet = useFleetStore();
+    const uav = fleet.selectedUav;
+    if (!uav) return null;
+    return localToLonLat(uav.position.x, uav.position.y, fleet.frame);
+  }
+
+  function altitudeFromText(text: string): number | null {
+    const meter = text.match(/(\d+(?:\.\d+)?)\s*(?:米|m(?![a-z])|公尺)/i);
+    if (meter) return Number(meter[1]);
+    const height = text.match(/高度\s*[:：]?\s*(\d+(?:\.\d+)?)/);
+    if (height) return Number(height[1]);
+    return null;
+  }
+
+  async function persist() {
+    const fleet = useFleetStore();
+    const session = useSessionStore();
+    if (!session.current) return;
+    await session.saveState({
+      modelId: fleet.modelId,
+      selectedUavId: fleet.selectedUavId,
+      draft: {
+        start: draft.start,
+        goal: draft.goal,
+        flightAltitude: draft.flightAltitude,
+        algorithm: draft.algorithm,
+        speed: draft.speed,
+        searchMargin: draft.searchMargin,
+      },
+      lastPlan: plan.value
+        ? {
+            taskId: plan.value.plan.taskId,
+            distance: plan.value.plan.totalDistance,
+            duration: plan.value.plan.estimatedTime,
+            waypoints: plan.value.plan.waypointCount,
+          }
+        : null,
+      lastPlanResult: plan.value,
+      lastAllocationResult: allocation.value,
+      taskPoints: taskPoints.value,
+      lastAllocation: allocation.value ? allocation.value.allocations : null,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  async function runPlan(overrides?: {
+    start?: { lon: number; lat: number };
+    goal?: { lon: number; lat: number };
+    alt?: number;
+    uavId?: string;
+    silent?: boolean;
+  }): Promise<PlanResult> {
+    const fleet = useFleetStore();
+    const session = useSessionStore();
+    if (!fleet.model) throw new Error('空域模型未加载');
+
+    const start = overrides?.start ?? draft.start;
+    const goal = overrides?.goal ?? draft.goal;
+    const alt = Math.max(5, Math.min(300, overrides?.alt ?? draft.flightAltitude));
+    const uavId = overrides?.uavId ?? fleet.selectedUavId ?? 'uav-01';
+    const speed = fleet.uavs.find((u) => u.id === uavId)?.speed ?? draft.speed;
+
+    busy.value = 'plan';
+    try {
+      const result = await nodeApi.plan({
+        modelId: fleet.modelId,
+        uavId,
+        taskId: draft.taskId,
+        start: { ...start, alt },
+        goal: { ...goal, alt },
+        flightAltitude: alt,
+        searchMargin: draft.searchMargin,
+        algorithm: draft.algorithm,
+        speed,
+      });
+
+      plan.value = result;
+      routeVersion.value += 1;
+      draft.start = { ...start };
+      draft.goal = { ...goal };
+      draft.flightAltitude = alt;
+      focus.value = {
+        lon: (start.lon + goal.lon) / 2,
+        lat: (start.lat + goal.lat) / 2,
+        alt: Math.max(1200, result.plan.totalDistance * 1.4),
+        ts: Date.now(),
+      };
+
+      const detail = `${fmtDistance(result.plan.totalDistance)} · ${fmtDuration(result.plan.estimatedTime)} · ${result.plan.waypointCount} 航点`;
+      setLastAction('航线规划', 'ok', detail);
+      await session.saveRoute(`route-${result.plan.taskId || Date.now()}`, result);
+      await session.log({ action: '航线规划', status: 'ok', detail });
+      await persist();
+
+      if (!overrides?.silent) {
+        session.pushMessage(
+          'assistant',
+          `航线已生成：${detail}，巡航高度 ${alt} m，算法 ${result.algorithm}。`,
+          'plan',
+          {
+            distance: result.plan.totalDistance,
+            duration: result.plan.estimatedTime,
+            waypoints: result.plan.waypointCount,
+            algorithm: result.algorithm,
+          },
+        );
+      }
+      return result;
+    } catch (err) {
+      const message = errorText(err);
+      setLastAction('航线规划', 'fail', message);
+      await session.log({ action: '航线规划', status: 'fail', detail: message });
+      throw new Error(message);
+    } finally {
+      busy.value = '';
+    }
+  }
+
+  async function runAllocation(req: {
+    uavs: Uav[];
+    tasks: Array<{
+      id: string;
+      position: { x: number; y: number; z: number };
+      priority: string;
+      payload_weight: number;
+      time_limit: number | null;
+    }>;
+    algorithm?: string;
+    stations?: Array<{ id: string; position: { x: number; y: number; z: number }; power: number; slots: number }>;
+    energy_strategy?: string;
+  }) {
+    const session = useSessionStore();
+    busy.value = 'allocate';
+    try {
+      const result = await pythonApi.allocate({
+        uavs: req.uavs,
+        tasks: req.tasks,
+        algorithm: req.algorithm ?? 'hungarian',
+        stations: req.stations ?? [],
+        energy_strategy: req.energy_strategy ?? 'none',
+      });
+      allocation.value = result;
+      const detail = `${result.allocations.length} 条分配 · ${result.unassigned_tasks.length} 个未分配 · ${result.algorithm_used}`;
+      setLastAction('任务分配', 'ok', detail);
+      await session.log({ action: '任务分配', status: 'ok', detail });
+      await persist();
+      return result;
+    } catch (err) {
+      const message = errorText(err);
+      setLastAction('任务分配', 'fail', message);
+      await session.log({ action: '任务分配', status: 'fail', detail: message });
+      throw new Error(message);
+    } finally {
+      busy.value = '';
+    }
+  }
+
+  async function runAdaptability(payload: {
+    uavs: Uav[];
+    task: { id: string; position: { x: number; y: number; z: number }; priority: string; payload_weight: number; time_limit: number | null };
+    min_battery_reserve?: number;
+  }) {
+    const session = useSessionStore();
+    busy.value = 'adapt';
+    try {
+      const result = await pythonApi.batchAdaptability({
+        uavs: payload.uavs,
+        task: payload.task,
+        min_battery_reserve: payload.min_battery_reserve ?? 0.2,
+      });
+      adaptability.value = {
+        results: result.results as unknown as Array<Record<string, unknown>>,
+        best: result.best_uav_id,
+      };
+      const best = result.results.find((r) => r.uav_id === result.best_uav_id);
+      const detail = best
+        ? `最优 ${best.uav_id} · 适配分 ${(best.score * 100).toFixed(0)}%`
+        : `已评估 ${result.results.length} 架`;
+      setLastAction('适配评估', 'ok', detail);
+      await session.log({ action: '适配评估', status: 'ok', detail });
+      return result;
+    } catch (err) {
+      const message = errorText(err);
+      setLastAction('适配评估', 'fail', message);
+      await session.log({ action: '适配评估', status: 'fail', detail: message });
+      throw new Error(message);
+    } finally {
+      busy.value = '';
+    }
+  }
+
+  async function runRisk(payload: {
+    uav: Uav;
+    task: { id: string; position: { x: number; y: number; z: number }; priority: string; payload_weight: number; time_limit: number | null };
+    weather_factor: number;
+  }) {
+    const session = useSessionStore();
+    busy.value = 'risk';
+    try {
+      const result = await pythonApi.assessRisk({
+        uav: payload.uav,
+        task: payload.task,
+        weather_factor: payload.weather_factor,
+      });
+      risk.value = result as unknown as Record<string, unknown>;
+      const assessment = result.assessment;
+      const detail = `${assessment.risk_level.toUpperCase()} · 综合 ${(assessment.overall_score * 100).toFixed(0)}% · ${result.pass_check ? '通过' : '未通过'}`;
+      setLastAction('风险评估', 'ok', detail);
+      await session.log({ action: '风险评估', status: 'ok', detail });
+      return result;
+    } catch (err) {
+      const message = errorText(err);
+      setLastAction('风险评估', 'fail', message);
+      await session.log({ action: '风险评估', status: 'fail', detail: message });
+      throw new Error(message);
+    } finally {
+      busy.value = '';
+    }
+  }
+
+  function taskFromDraft(payloadWeight = 2, priority = 'medium') {
+    return {
+      id: `task-${Date.now().toString(36)}`,
+      position: toLocalPoint(draft.goal.lon, draft.goal.lat),
+      priority,
+      payload_weight: payloadWeight,
+      time_limit: null,
+    };
+  }
+
+  function toLocalPoint(lon: number, lat: number) {
+    const fleet = useFleetStore();
+    const local = lonLatToLocal(lon, lat, fleet.frame);
+    if (!local) throw new Error('空域模型未加载');
+    return { x: local.x, y: local.y, z: 0 };
+  }
+
+  async function queryClearance(lon: number, lat: number) {
+    const fleet = useFleetStore();
+    if (!fleet.modelId) return null;
+    try {
+      const result = await nodeApi.clearance(fleet.modelId, lon, lat);
+      clearance.value = result;
+      mapNotice.value = `${lon.toFixed(5)}, ${lat.toFixed(5)} · 净空 ${result.clearance_m.toFixed(1)} m`;
+      return result;
+    } catch {
+      clearance.value = null;
+      return null;
+    }
+  }
+
+  /** 对话入口：判断意图，分别走航线规划 / 任务分配 */
+  async function sendInstruction(text: string) {
+    const session = useSessionStore();
+    const fleet = useFleetStore();
+    const content = text.trim();
+    if (!content || chatBusy.value) return;
+
+    session.pushMessage('user', content);
+    void session.updateTitle(content);
+
+    if (!/(航|飞|规划|分配|派|调度|任务|架|米|高度|到|去)/.test(content)) {
+      session.pushMessage(
+        'assistant',
+        '我可以做三件事：① 用一句话规划航线（例：从布达拉宫飞往八廓街，80 米）；② 识别任务并分配无人机（例：派三架无人机去大昭寺）；③ 在右侧打开工具面板，手动调适配、风险、监控接口。',
+        'info',
+      );
+      return;
+    }
+
+    chatBusy.value = true;
+    const wantsAllocation = /(分配|派|调度|几架|架次|运力)/.test(content) && !/(航线|规划|航迹)/.test(content);
+    try {
+      if (wantsAllocation) {
+        await allocationFlow(content);
+      } else {
+        await planFlow(content);
+      }
+    } catch (err) {
+      const message = errorText(err);
+      session.pushMessage('assistant', message, 'error');
+      setLastAction(wantsAllocation ? '任务分配' : '航线规划', 'fail', message);
+      void session.log({
+        action: wantsAllocation ? '任务分配' : '航线规划',
+        status: 'fail',
+        detail: message,
+      });
+    } finally {
+      chatBusy.value = false;
+      busy.value = '';
+    }
+  }
+
+  async function planFlow(text: string) {
+    const session = useSessionStore();
+    const fleet = useFleetStore();
+    busy.value = 'parse';
+    const parsed = await nodeApi.parseInstruction(text);
+    parseResult.value = parsed;
+    busy.value = '';
+
+    const usable = parsed.tasks.filter((t) => t.poi && !t.coordinateMissing);
+    if (usable.length === 0) {
+      throw new Error('没有从这句话里识别到真实地名，试试「从布达拉宫飞往八廓街，80 米」。');
+    }
+
+    let start = { ...DEFAULT_START };
+    let goal = { ...DEFAULT_GOAL };
+    if (usable.length >= 2) {
+      start = { lon: usable[0].poi!.lon, lat: usable[0].poi!.lat };
+      goal = { lon: usable[usable.length - 1].poi!.lon, lat: usable[usable.length - 1].poi!.lat };
+    } else {
+      goal = { lon: usable[0].poi!.lon, lat: usable[0].poi!.lat };
+      const uavPos = selectedUavLonLat();
+      if (uavPos) start = uavPos;
+    }
+
+    const alt = altitudeFromText(text) ?? draft.flightAltitude;
+    const route = await runPlan({ start, goal, alt: Math.max(5, Math.min(300, alt)), silent: true });
+
+    const warnings = parsed.warnings.length > 0 ? `\n提示：${parsed.warnings.join('；')}` : '';
+    session.pushMessage(
+      'assistant',
+      `已规划：${usable[0].name} → ${usable[usable.length - 1].name}，巡航 ${route.flightAltitude ?? alt} m，航程 ${fmtDistance(route.plan.totalDistance)}，预计 ${fmtDuration(route.plan.estimatedTime)}，${route.plan.waypointCount} 个航点。${warnings}`,
+      'plan',
+      {
+        distance: route.plan.totalDistance,
+        duration: route.plan.estimatedTime,
+        waypoints: route.plan.waypointCount,
+        algorithm: route.algorithm,
+      },
+    );
+  }
+
+  async function allocationFlow(text: string) {
+    const session = useSessionStore();
+    const fleet = useFleetStore();
+    busy.value = 'parse';
+    const parsed = await nodeApi.parseInstruction(text);
+    parseResult.value = parsed;
+    busy.value = '';
+
+    const usable = parsed.tasks.filter((t) => t.poi && !t.coordinateMissing);
+    if (usable.length === 0) {
+      throw new Error('没识别到任务地点，试试「派三架无人机去大昭寺」。');
+    }
+
+    taskPoints.value = usable.map((t) => ({
+      id: t.id,
+      name: t.name,
+      lon: t.poi!.lon,
+      lat: t.poi!.lat,
+      priority: t.priority,
+    }));
+    focus.value = { lon: usable[0].poi!.lon, lat: usable[0].poi!.lat, alt: 2600, ts: Date.now() };
+
+    const result = await runAllocation({
+      uavs: parsed.request.uavs as unknown as Uav[],
+      tasks: parsed.request.tasks,
+      algorithm: parsed.request.algorithm,
+      stations: parsed.request.stations,
+      energy_strategy: parsed.request.energy_strategy,
+    });
+
+    const lines = result.allocations.map((a) => `${a.uav_id} → ${a.task_id}（代价 ${a.estimated_cost.toFixed(0)}）`);
+    const unassigned = result.unassigned_tasks.length > 0 ? `\n未分配：${result.unassigned_tasks.join('、')}` : '';
+    session.pushMessage(
+      'assistant',
+      `识别到 ${usable.length} 个任务（${usable.map((t) => `${t.name}/${PRIORITY_TEXT[t.priority] ?? t.priority}`).join('、')}），算法 ${result.algorithm_used}。\n${lines.join('\n')}${unassigned}`,
+      'allocate',
+      { allocations: result.allocations.length, unassigned: result.unassigned_tasks.length },
+    );
+    void fleet.loadUavs();
+  }
+
+  function restore(state: Record<string, unknown> | null) {
+    if (!state) return;
+    const savedDraft = state.draft as Partial<typeof draft> | undefined;
+    if (savedDraft) {
+      if (savedDraft.start) draft.start = savedDraft.start;
+      if (savedDraft.goal) draft.goal = savedDraft.goal;
+      if (savedDraft.flightAltitude) draft.flightAltitude = savedDraft.flightAltitude;
+      if (savedDraft.algorithm) draft.algorithm = savedDraft.algorithm;
+      if (savedDraft.speed) draft.speed = savedDraft.speed;
+      if (savedDraft.searchMargin) draft.searchMargin = savedDraft.searchMargin;
+    }
+    const savedPlan = state.lastPlan as Record<string, unknown> | null;
+    if (savedPlan) {
+      lastAction.value = {
+        title: '航线规划',
+        status: 'ok',
+        detail: `${fmtDistance(Number(savedPlan.distance))} · ${fmtDuration(Number(savedPlan.duration))}`,
+        ts: String(state.updatedAt ?? new Date().toISOString()),
+      };
+    }
+    if (state.lastPlanResult) {
+      plan.value = state.lastPlanResult as PlanResult;
+      routeVersion.value += 1;
+    }
+    if (state.lastAllocationResult) {
+      allocation.value = state.lastAllocationResult as AllocationResult;
+    }
+    if (Array.isArray(state.taskPoints)) {
+      taskPoints.value = state.taskPoints as TaskPoint[];
+    }
+  }
+
+  function clearAll() {
+    plan.value = null;
+    allocation.value = null;
+    adaptability.value = null;
+    risk.value = null;
+    parseResult.value = null;
+    taskPoints.value = [];
+    clearance.value = null;
+    lastAction.value = null;
+    routeVersion.value += 1;
+  }
+
+  return {
+    draft,
+    plan,
+    allocation,
+    adaptability,
+    risk,
+    parseResult,
+    taskPoints,
+    clearance,
+    picking,
+    busy,
+    chatBusy,
+    lastAction,
+    routeVersion,
+    focus,
+    mapNotice,
+    canPlan,
+    runPlan,
+    runAllocation,
+    runAdaptability,
+    runRisk,
+    queryClearance,
+    sendInstruction,
+    restore,
+    clearAll,
+    persist,
+    selectedUavLonLat,
+    taskFromDraft,
+    toLocalPoint,
+  };
+});

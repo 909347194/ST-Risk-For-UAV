@@ -21,26 +21,88 @@ def _build_cost_matrix(uavs: list[UAV], tasks: list[Task]) -> list[list[float]]:
 
 
 def _hungarian_solve(cost_matrix: list[list[float]]) -> list[tuple[int, int]]:
-    """简化版匈牙利算法（穷举，适合小规模）"""
+    """最小代价指派：小规模穷举，大规模走 O(n³) 最短增广路。
+
+    原实现只做穷举，n=11 时 11! ≈ 4000 万次排列，单次分配要 30 秒以上。
+    n ≤ 7 保留穷举（5040 次，行为与历史版本完全一致），更大规模改用
+    带势函数的最短增广路算法，结果同样是全局最优。
+    """
     n_rows = len(cost_matrix)
     n_cols = len(cost_matrix[0])
     n = max(n_rows, n_cols)
 
-    padded = [[0.0] * n for _ in range(n)]
+    if n <= 7:
+        padded = [[0.0] * n for _ in range(n)]
+        for i in range(n_rows):
+            for j in range(n_cols):
+                padded[i][j] = cost_matrix[i][j]
+
+        best_cost = float("inf")
+        best_assignment: list[tuple[int, int]] = []
+
+        for perm in itertools.permutations(range(n)):
+            cost = sum(padded[i][perm[i]] for i in range(n_rows))
+            if cost < best_cost:
+                best_cost = cost
+                best_assignment = [(i, perm[i]) for i in range(n_rows) if perm[i] < n_cols]
+
+        return best_assignment
+
+    # 补齐成方阵，空行/空列代价 0（等价于“未匹配不收费”）
+    BIG = 1e12
+    a = [[0.0] * (n + 1) for _ in range(n + 1)]
     for i in range(n_rows):
         for j in range(n_cols):
-            padded[i][j] = cost_matrix[i][j]
+            value = cost_matrix[i][j]
+            a[i + 1][j + 1] = value if value < BIG else BIG
 
-    best_cost = float("inf")
-    best_assignment: list[tuple[int, int]] = []
+    u = [0.0] * (n + 1)
+    v = [0.0] * (n + 1)
+    p = [0] * (n + 1)  # p[j] = 占据第 j 列的行号
+    way = [0] * (n + 1)
+    inf = float("inf")
 
-    for perm in itertools.permutations(range(n)):
-        cost = sum(padded[i][perm[i]] for i in range(n_rows))
-        if cost < best_cost:
-            best_cost = cost
-            best_assignment = [(i, perm[i]) for i in range(n_rows) if perm[i] < n_cols]
+    for i in range(1, n + 1):
+        p[0] = i
+        j0 = 0
+        minv = [inf] * (n + 1)
+        used = [False] * (n + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = inf
+            j1 = 0
+            for j in range(1, n + 1):
+                if used[j]:
+                    continue
+                cur = a[i0][j] - u[i0] - v[j]
+                if cur < minv[j]:
+                    minv[j] = cur
+                    way[j] = j0
+                if minv[j] < delta:
+                    delta = minv[j]
+                    j1 = j
+            for j in range(n + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
 
-    return best_assignment
+    return sorted(
+        (p[j] - 1, j - 1)
+        for j in range(1, n + 1)
+        if p[j] != 0 and p[j] <= n_rows and j <= n_cols
+    )
 
 
 def hungarian_allocate(

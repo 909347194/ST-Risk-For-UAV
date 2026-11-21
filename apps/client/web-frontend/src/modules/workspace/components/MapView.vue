@@ -1,0 +1,746 @@
+<template>
+  <div class="map-shell">
+    <div ref="host" class="cesium-host"></div>
+
+    <div class="map-toolbar">
+      <div class="seg">
+        <button :class="{ active: mode === '3d' }" @click="setMode('3d')">三维</button>
+        <button :class="{ active: mode === '2d' }" @click="setMode('2d')">二维</button>
+      </div>
+      <div class="chips">
+        <button :class="{ on: showBuildings }" @click="toggleBuildings">空域</button>
+        <button :class="{ on: showRoute }" @click="toggleRoute">航线</button>
+        <button :class="{ on: showFleet }" @click="toggleFleet">机队</button>
+      </div>
+    </div>
+
+    <div v-if="mission.picking" class="pick-hint">
+      点击地图选择{{ mission.picking === 'start' ? '起点' : '终点' }}
+      <button @click="mission.picking = null">取消</button>
+    </div>
+
+    <div class="map-status">
+      <span v-if="hoverCoord" class="mono">{{ hoverCoord }}</span>
+      <span v-if="mission.mapNotice">{{ mission.mapNotice }}</span>
+      <span v-if="buildingState">{{ buildingState }}</span>
+    </div>
+
+    <div class="map-legend">
+      <span><i class="dot start"></i>起点</span>
+      <span><i class="dot goal"></i>终点</span>
+      <span><i class="dot uav"></i>无人机</span>
+      <span class="credit">© OpenStreetMap</span>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import * as Cesium from 'cesium';
+import 'cesium/Build/Cesium/Widgets/widgets.css';
+import { useFleetStore } from '../stores/fleet';
+import { useMissionStore } from '../stores/mission';
+import { localToLonLat } from '../lib/geo';
+import { STATUS_TEXT } from '../lib/format';
+
+const host = ref<HTMLDivElement | null>(null);
+const fleet = useFleetStore();
+const mission = useMissionStore();
+
+const mode = ref<'3d' | '2d'>('3d');
+const showBuildings = ref(true);
+const showRoute = ref(true);
+const showFleet = ref(true);
+const hoverCoord = ref('');
+const buildingState = ref('');
+
+let viewer: Cesium.Viewer | null = null;
+let buildingPrimitive: Cesium.Primitive | null = null;
+let routeSource: Cesium.CustomDataSource | null = null;
+let draftSource: Cesium.CustomDataSource | null = null;
+let taskSource: Cesium.CustomDataSource | null = null;
+let fleetSource: Cesium.CustomDataSource | null = null;
+let clickHandler: Cesium.ScreenSpaceEventHandler | null = null;
+let resizeObserver: ResizeObserver | null = null;
+let buildingsLoaded = false;
+
+const START_COLOR = Cesium.Color.fromCssColorString('#16a34a');
+const GOAL_COLOR = Cesium.Color.fromCssColorString('#ef4444');
+const ROUTE_COLOR = Cesium.Color.fromCssColorString('#0369a1');
+const REGION_COLOR = Cesium.Color.fromCssColorString('#2563eb');
+
+function setMode(next: '3d' | '2d') {
+  if (!viewer || mode.value === next) return;
+  mode.value = next;
+  const scene = viewer.scene;
+
+  const off = scene.morphComplete.addEventListener(() => {
+    off();
+    if (!viewer) return;
+    if (mode.value === '2d') {
+      viewer.camera.setView({
+        destination: Cesium.Rectangle.fromDegrees(91.04, 29.605, 91.175, 29.71),
+      });
+    } else {
+      viewer.camera.lookAt(
+        cartesian(91.126, 29.655, 0),
+        new Cesium.HeadingPitchRange(0, Cesium.Math.toRadians(-42), 4200),
+      );
+      viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
+    }
+  });
+
+  if (next === '2d') scene.morphTo2D(0.8);
+  else scene.morphTo3D(0.8);
+}
+
+function toggleBuildings() {
+  showBuildings.value = !showBuildings.value;
+  if (buildingPrimitive) buildingPrimitive.show = showBuildings.value;
+  if (showBuildings.value && !buildingsLoaded) void loadBuildings();
+}
+
+function toggleRoute() {
+  showRoute.value = !showRoute.value;
+  if (routeSource) routeSource.show = showRoute.value;
+}
+
+function toggleFleet() {
+  showFleet.value = !showFleet.value;
+  if (fleetSource) fleetSource.show = showFleet.value;
+}
+
+function droneIcon(color: string): string {
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+  ctx.clearRect(0, 0, 64, 64);
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(16, 16);
+  ctx.lineTo(48, 48);
+  ctx.moveTo(48, 16);
+  ctx.lineTo(16, 48);
+  ctx.stroke();
+  for (const [x, y] of [[16, 16], [48, 16], [16, 48], [48, 48]]) {
+    ctx.beginPath();
+    ctx.ellipse(x, y, 9, 3.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.beginPath();
+  ctx.arc(32, 32, 7, 0, Math.PI * 2);
+  ctx.fill();
+  return canvas.toDataURL('image/png');
+}
+
+const UAV_COLORS: Record<string, string> = {
+  idle: '#2563eb',
+  assigned: '#f59e0b',
+  in_flight: '#16a34a',
+  returning: '#8b5cf6',
+  maintenance: '#ef4444',
+  offline: '#94a3b8',
+};
+
+function uavIcon(status: string): string {
+  return droneIcon(UAV_COLORS[status] ?? '#2563eb');
+}
+
+function cartesian(lon: number, lat: number, z: number) {
+  return Cesium.Cartesian3.fromDegrees(lon, lat, z);
+}
+
+function setupViewer() {
+  if (!host.value) return;
+  viewer = new Cesium.Viewer(host.value, {
+    baseLayer: new Cesium.ImageryLayer(
+      // OSM 德国镜像：WGS84 / Web Mercator，与空域数据同基准，无 key。
+      // 官方 tile.openstreetmap.org 在国内部分网络不可达，故用镜像。
+      new Cesium.UrlTemplateImageryProvider({
+        url: 'https://{s}.tile.openstreetmap.de/{z}/{x}/{y}.png',
+        subdomains: ['a', 'b', 'c'],
+        credit: new Cesium.Credit('© OpenStreetMap contributors'),
+        maximumLevel: 16,
+      }),
+    ),
+    terrainProvider: new Cesium.EllipsoidTerrainProvider(),
+    animation: false,
+    timeline: false,
+    baseLayerPicker: false,
+    geocoder: false,
+    homeButton: false,
+    sceneModePicker: false,
+    navigationHelpButton: false,
+    fullscreenButton: false,
+    infoBox: false,
+    selectionIndicator: false,
+  });
+
+  const scene = viewer.scene;
+  scene.globe.baseColor = Cesium.Color.fromCssColorString('#e8edf4');
+  scene.backgroundColor = Cesium.Color.fromCssColorString('#eef2f7');
+  if (scene.skyAtmosphere) scene.skyAtmosphere.show = false;
+  if (scene.skyBox) scene.skyBox.show = false;
+  scene.fog.enabled = false;
+  scene.globe.showGroundAtmosphere = false;
+  if (scene.sun) scene.sun.show = false;
+  if (scene.moon) scene.moon.show = false;
+  scene.screenSpaceCameraController.minimumZoomDistance = 40;
+
+  const credit = viewer.cesiumWidget.creditContainer as HTMLElement;
+  credit.style.display = 'none';
+
+  const base = viewer.imageryLayers.get(0);
+  if (base) {
+    // 轻去饱和：保留路网与地名，同时让建筑体块和航线更突出
+    base.saturation = 0.45;
+    base.brightness = 0.96;
+    base.contrast = 1.08;
+  }
+  (window as unknown as { __stViewer?: Cesium.Viewer }).__stViewer = viewer;
+
+  routeSource = new Cesium.CustomDataSource('route');
+  draftSource = new Cesium.CustomDataSource('draft');
+  taskSource = new Cesium.CustomDataSource('tasks');
+  fleetSource = new Cesium.CustomDataSource('fleet');
+  void viewer.dataSources.add(routeSource);
+  void viewer.dataSources.add(draftSource);
+  void viewer.dataSources.add(taskSource);
+  void viewer.dataSources.add(fleetSource);
+
+  viewer.camera.lookAt(
+    cartesian(91.126, 29.655, 0),
+    new Cesium.HeadingPitchRange(0, Cesium.Math.toRadians(-42), 4200),
+  );
+  viewer.camera.lookAtTransform(Cesium.Matrix4.IDENTITY);
+
+  clickHandler = new Cesium.ScreenSpaceEventHandler(scene.canvas);
+  clickHandler.setInputAction((movement: { position: Cesium.Cartesian2 }) => {
+    const lonLat = pickLonLat(movement.position);
+    if (!lonLat) return;
+    if (mission.picking === 'start') {
+      mission.draft.start = lonLat;
+      mission.picking = null;
+      drawDraft();
+    } else if (mission.picking === 'goal') {
+      mission.draft.goal = lonLat;
+      mission.picking = null;
+      drawDraft();
+    } else {
+      void mission.queryClearance(lonLat.lon, lonLat.lat);
+    }
+  }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
+
+  clickHandler.setInputAction((movement: { endPosition: Cesium.Cartesian2 }) => {
+    const lonLat = pickLonLat(movement.endPosition);
+    hoverCoord.value = lonLat ? `${lonLat.lon.toFixed(5)}, ${lonLat.lat.toFixed(5)}` : '';
+  }, Cesium.ScreenSpaceEventType.MOUSE_MOVE);
+
+  resizeObserver = new ResizeObserver(() => viewer?.resize());
+  resizeObserver.observe(host.value);
+
+  void drawRegion();
+  void loadBuildings();
+}
+
+function pickLonLat(position: Cesium.Cartesian2): { lon: number; lat: number } | null {
+  if (!viewer) return null;
+  const scene = viewer.scene;
+  const ray = viewer.camera.getPickRay(position);
+  const cartesian = ray ? scene.globe.pick(ray, scene) : undefined;
+  const fallback = cartesian ?? viewer.camera.pickEllipsoid(position, scene.globe.ellipsoid);
+  if (!fallback) return null;
+  const carto = Cesium.Cartographic.fromCartesian(fallback);
+  if (!carto) return null;
+  return {
+    lon: Cesium.Math.toDegrees(carto.longitude),
+    lat: Cesium.Math.toDegrees(carto.latitude),
+  };
+}
+
+async function drawRegion() {
+  if (!viewer) return;
+  try {
+    const res = await fetch('/worlds/lhasa_chengguan/region.geojson');
+    if (!res.ok) return;
+    const data = (await res.json()) as {
+      features: Array<{ geometry: { type: string; coordinates: number[][][] } }>;
+    };
+    for (const feature of data.features ?? []) {
+      if (feature.geometry.type !== 'Polygon') continue;
+      const ring = feature.geometry.coordinates[0].map(([lon, lat]) => cartesian(lon, lat, 1.5));
+      viewer.entities.add({
+        polyline: {
+          positions: ring,
+          width: 2,
+          material: new Cesium.PolylineDashMaterialProperty({
+            color: REGION_COLOR.withAlpha(0.75),
+            dashLength: 12,
+          }),
+          arcType: Cesium.ArcType.NONE,
+        },
+      });
+    }
+  } catch {
+    /* 区域边界是锦上添花，失败不影响主流程 */
+  }
+}
+
+async function loadBuildings() {
+  if (!viewer || buildingsLoaded) return;
+  buildingsLoaded = true;
+  buildingState.value = '空域模型加载中…';
+  try {
+    const res = await fetch('/worlds/lhasa_chengguan/building/buildings.geojson');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = (await res.json()) as {
+      features: Array<{
+        properties: { Height?: number };
+        geometry: { type: string; coordinates: number[][][][] | number[][][] };
+      }>;
+    };
+
+    const instances: Cesium.GeometryInstance[] = [];
+    for (const feature of data.features) {
+      const height = Math.max(2.5, Number(feature.properties?.Height ?? 6));
+      // 蓝灰体块：灰调底图上有清晰层次，越高的楼略深
+      const light = 0.76 - Math.min(0.2, height / 320);
+      const color = Cesium.Color.fromHsl(0.58, 0.24, light, 1);
+      const attr = Cesium.ColorGeometryInstanceAttribute.fromColor(color);
+      const polygons =
+        feature.geometry.type === 'MultiPolygon'
+          ? (feature.geometry.coordinates as number[][][][])
+          : [feature.geometry.coordinates as number[][][]];
+
+      for (const polygon of polygons) {
+        if (!polygon.length) continue;
+        const outer = polygon[0].map(([lon, lat]) => cartesian(lon, lat, 0));
+        if (outer.length < 3) continue;
+        const holes = polygon.slice(1).map(
+          (ring) => new Cesium.PolygonHierarchy(ring.map(([lon, lat]) => cartesian(lon, lat, 0))),
+        );
+        instances.push(
+          new Cesium.GeometryInstance({
+            geometry: new Cesium.PolygonGeometry({
+              polygonHierarchy: new Cesium.PolygonHierarchy(outer, holes),
+              height: 0,
+              extrudedHeight: height,
+              vertexFormat: Cesium.PerInstanceColorAppearance.VERTEX_FORMAT,
+            }),
+            attributes: { color: attr },
+          }),
+        );
+      }
+    }
+
+    buildingPrimitive = new Cesium.Primitive({
+      geometryInstances: instances,
+      appearance: new Cesium.PerInstanceColorAppearance({ flat: false, translucent: false }),
+      asynchronous: true,
+    });
+    buildingPrimitive.show = showBuildings.value;
+    viewer.scene.primitives.add(buildingPrimitive);
+    buildingState.value = `空域模型 · ${data.features.length.toLocaleString()} 栋`;
+  } catch {
+    buildingState.value = '空域模型加载失败';
+  }
+}
+
+function drawRoute() {
+  const source = routeSource;
+  if (!source) return;
+  source.entities.removeAll();
+  const plan = mission.plan;
+  if (!plan) return;
+
+  const points = plan.plan.waypoints
+    .filter((w) => w.lon !== null && w.lat !== null)
+    .map((w) => cartesian(w.lon!, w.lat!, w.z));
+
+  if (points.length >= 2) {
+    // 浅色底图上用白色描边 + 深蓝芯线，保证任何缩放下都清晰
+    source.entities.add({
+      polyline: {
+        positions: points,
+        width: 9,
+        arcType: Cesium.ArcType.NONE,
+        material: Cesium.Color.WHITE.withAlpha(0.85),
+      },
+    });
+    source.entities.add({
+      polyline: {
+        positions: points,
+        width: 4.5,
+        arcType: Cesium.ArcType.NONE,
+        material: ROUTE_COLOR,
+      },
+    });
+    source.entities.add({
+      polyline: {
+        positions: points,
+        width: 16,
+        arcType: Cesium.ArcType.NONE,
+        material: new Cesium.PolylineGlowMaterialProperty({
+          glowPower: 0.12,
+          color: Cesium.Color.fromCssColorString('#38bdf8').withAlpha(0.22),
+        }),
+      },
+    });
+  }
+
+  const start = plan.start;
+  const goal = plan.goal;
+  const alt = plan.flightAltitude ?? 80;
+  source.entities.add({
+    position: cartesian(start.lon, start.lat, alt),
+    point: { pixelSize: 11, color: START_COLOR, outlineColor: Cesium.Color.WHITE, outlineWidth: 2 },
+    label: labelOpts('起点', START_COLOR),
+  });
+  source.entities.add({
+    position: cartesian(goal.lon, goal.lat, alt),
+    point: { pixelSize: 11, color: GOAL_COLOR, outlineColor: Cesium.Color.WHITE, outlineWidth: 2 },
+    label: labelOpts('终点', GOAL_COLOR),
+  });
+
+  for (const [lon, lat] of [[start.lon, start.lat], [goal.lon, goal.lat]] as Array<[number, number]>) {
+    source.entities.add({
+      polyline: {
+        positions: [cartesian(lon, lat, 0), cartesian(lon, lat, alt)],
+        width: 1,
+        arcType: Cesium.ArcType.NONE,
+        material: new Cesium.PolylineDashMaterialProperty({
+          color: Cesium.Color.fromCssColorString('#94a3b8').withAlpha(0.8),
+          dashLength: 8,
+        }),
+      },
+    });
+  }
+}
+
+function labelOpts(text: string, color: Cesium.Color) {
+  return {
+    text,
+    font: '500 12px system-ui, sans-serif',
+    fillColor: color,
+    outlineColor: Cesium.Color.WHITE,
+    outlineWidth: 3,
+    style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+    pixelOffset: new Cesium.Cartesian2(0, -22),
+    disableDepthTestDistance: Number.POSITIVE_INFINITY,
+  };
+}
+
+function drawDraft() {
+  const source = draftSource;
+  if (!source) return;
+  source.entities.removeAll();
+  const alt = mission.draft.flightAltitude;
+  source.entities.add({
+    position: cartesian(mission.draft.start.lon, mission.draft.start.lat, alt),
+    point: { pixelSize: 9, color: START_COLOR.withAlpha(0.9), outlineColor: Cesium.Color.WHITE, outlineWidth: 2 },
+    label: labelOpts('起点', START_COLOR),
+  });
+  source.entities.add({
+    position: cartesian(mission.draft.goal.lon, mission.draft.goal.lat, alt),
+    point: { pixelSize: 9, color: GOAL_COLOR.withAlpha(0.9), outlineColor: Cesium.Color.WHITE, outlineWidth: 2 },
+    label: labelOpts('终点', GOAL_COLOR),
+  });
+}
+
+function drawFleet() {
+  const source = fleetSource;
+  if (!source) return;
+  source.entities.removeAll();
+  for (const uav of fleet.uavs) {
+    const pos = fleet.frame
+      ? localToLonLat(uav.position.x, uav.position.y, fleet.frame)
+      : null;
+    if (!pos) continue;
+    source.entities.add({
+      position: cartesian(pos.lon, pos.lat, Math.max(uav.position.z ?? 0, 2)),
+      billboard: {
+        image: uavIcon(uav.status),
+        width: 26,
+        height: 26,
+        verticalOrigin: Cesium.VerticalOrigin.CENTER,
+        disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        distanceDisplayCondition: new Cesium.DistanceDisplayCondition(0, 9000),
+      },
+      label: {
+        text: `${uav.id} · ${STATUS_TEXT[uav.status] ?? uav.status}`,
+        font: '500 11px system-ui, sans-serif',
+        show: mode.value === '3d',
+        fillColor: Cesium.Color.fromCssColorString('#0f172a'),
+        outlineColor: Cesium.Color.WHITE,
+        outlineWidth: 3.5,
+        style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+        pixelOffset: new Cesium.Cartesian2(0, 26),
+        disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        distanceDisplayCondition: new Cesium.DistanceDisplayCondition(0, 9000),
+      },
+    });
+  }
+}
+
+function drawTasks() {
+  const source = taskSource;
+  if (!source) return;
+  source.entities.removeAll();
+  mission.taskPoints.forEach((task, index) => {
+    source.entities.add({
+      position: cartesian(task.lon, task.lat, 4),
+      point: {
+        pixelSize: 9,
+        color: Cesium.Color.fromCssColorString('#f59e0b'),
+        outlineColor: Cesium.Color.WHITE,
+        outlineWidth: 2,
+      },
+      label: {
+        text: `${index + 1}. ${task.name}`,
+        font: '500 11px system-ui, sans-serif',
+        fillColor: Cesium.Color.fromCssColorString('#92400e'),
+        outlineColor: Cesium.Color.WHITE,
+        outlineWidth: 3,
+        style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+        pixelOffset: new Cesium.Cartesian2(0, -18),
+        disableDepthTestDistance: Number.POSITIVE_INFINITY,
+      },
+    });
+  });
+}
+
+onMounted(() => {
+  setupViewer();
+  window.addEventListener('keydown', onEscape);
+  watch(
+    () => mission.routeVersion,
+    () => drawRoute(),
+    { immediate: true },
+  );
+  watch(
+    () => fleet.uavs,
+    () => drawFleet(),
+    { deep: true, immediate: true },
+  );
+  watch(
+    () => mission.taskPoints,
+    () => drawTasks(),
+    { deep: true, immediate: true },
+  );
+  watch(
+    () => [mission.draft.start, mission.draft.goal, mission.draft.flightAltitude],
+    () => drawDraft(),
+    { deep: true, immediate: true },
+  );
+  watch(
+    () => mission.focus,
+    (focus) => {
+      if (!focus || !viewer) return;
+      viewer.camera.flyToBoundingSphere(
+        new Cesium.BoundingSphere(cartesian(focus.lon, focus.lat, 0), 600),
+        {
+          offset: new Cesium.HeadingPitchRange(0, Cesium.Math.toRadians(-48), Math.max(1100, focus.alt)),
+          duration: 1.1,
+        },
+      );
+    },
+  );
+  watch(
+    () => fleet.model?.bbox,
+    (bbox) => {
+      if (bbox) warmTiles(bbox);
+    },
+    { immediate: true },
+  );
+});
+
+/** 预取运营区底图瓦片，让 Cesium 首屏直接命中浏览器缓存 */
+function warmTiles(bbox: { lonMin: number; lonMax: number; latMin: number; latMax: number }) {
+  const hosts = ['a', 'b', 'c'];
+  const jobs: string[] = [];
+  for (const z of [14, 15]) {
+    const n = 2 ** z;
+    const xt = (lon: number) => Math.floor(((lon + 180) / 360) * n);
+    const yt = (lat: number) => {
+      const rad = (lat * Math.PI) / 180;
+      return Math.floor(
+        ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n,
+      );
+    };
+    for (let x = xt(bbox.lonMin); x <= xt(bbox.lonMax); x += 1) {
+      for (let y = yt(bbox.latMax); y <= yt(bbox.latMin); y += 1) {
+        jobs.push(`https://${hosts[jobs.length % hosts.length]}.tile.openstreetmap.de/${z}/${x}/${y}.png`);
+      }
+    }
+  }
+  let i = 0;
+  const worker = async () => {
+    while (i < jobs.length) {
+      const url = jobs[i++];
+      // 用 Image 预加载，与 Cesium 的图片请求同模式，命中同一份 HTTP 缓存
+      await new Promise<void>((resolve) => {
+        const img = new Image();
+        img.onload = () => resolve();
+        img.onerror = () => resolve();
+        img.src = url;
+      });
+    }
+  };
+  void Promise.all([worker(), worker(), worker(), worker()]);
+}
+
+function onEscape(event: KeyboardEvent) {
+  if (event.key === 'Escape') mission.picking = null;
+}
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onEscape);
+  resizeObserver?.disconnect();
+  clickHandler?.destroy();
+  if (viewer && !viewer.isDestroyed()) viewer.destroy();
+  viewer = null;
+});
+
+defineExpose({ setMode });
+</script>
+
+<style scoped>
+.map-shell {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #eef2f7;
+}
+.cesium-host {
+  position: absolute;
+  inset: 0;
+}
+.map-toolbar {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 5;
+}
+.seg {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.1);
+  backdrop-filter: blur(6px);
+}
+.seg button {
+  border: 0;
+  background: transparent;
+  padding: 6px 14px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: #475569;
+  cursor: pointer;
+}
+.seg button.active {
+  background: #1f2937;
+  color: #fff;
+}
+.chips {
+  display: flex;
+  gap: 6px;
+}
+.chips button {
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(255, 255, 255, 0.9);
+  color: #475569;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+}
+.chips button.on {
+  border-color: rgba(37, 99, 235, 0.4);
+  color: #1d4ed8;
+  background: rgba(219, 234, 254, 0.92);
+}
+.pick-hint {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 7px 12px;
+  border-radius: 999px;
+  background: rgba(31, 41, 55, 0.92);
+  color: #fff;
+  font-size: 12px;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.2);
+}
+.pick-hint button {
+  border: 0;
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.map-status {
+  position: absolute;
+  left: 14px;
+  bottom: 44px;
+  z-index: 5;
+  display: flex;
+  gap: 12px;
+  font-size: 11px;
+  color: #475569;
+  background: rgba(255, 255, 255, 0.85);
+  padding: 4px 10px;
+  border-radius: 8px;
+  backdrop-filter: blur(6px);
+}
+.map-legend {
+  position: absolute;
+  right: 14px;
+  bottom: 44px;
+  z-index: 5;
+  display: flex;
+  gap: 12px;
+  font-size: 11px;
+  color: #475569;
+  background: rgba(255, 255, 255, 0.85);
+  padding: 4px 10px;
+  border-radius: 8px;
+}
+.map-legend .dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 4px;
+}
+.dot.start {
+  background: #16a34a;
+}
+.dot.goal {
+  background: #ef4444;
+}
+.dot.uav {
+  background: #2563eb;
+}
+.credit {
+  color: #94a3b8;
+}
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+</style>

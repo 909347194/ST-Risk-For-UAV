@@ -1,33 +1,85 @@
-// Node 后端 API 客户端 — 调用 Agent 业务逻辑
+// Node 后端 API 客户端 — 空域模型 / 航线规划 / 自然语言解析
+//
+// 前端不直接调 Python 的空域规划：Node 负责 PostGIS 取障碍圆、航点回填经纬度，
+// 返回的 waypoint 自带 lon/lat，地图可以直接画。
 
 import { createHttpClient } from '../http';
-import type { AgentTaskRequest, AgentTaskResponse, CreateUavRequest, UavResponse } from '@st-risk/shared-ts';
+import type {
+  AirspaceModel,
+  AirspaceModelDetail,
+  ClearanceResult,
+  ParseResult,
+  PlanResult,
+} from '../types';
 
-const http = createHttpClient('/api/v1');
+const http = createHttpClient('/api/v1', 60000);
+
+export interface PlanParams {
+  modelId: string;
+  uavId: string;
+  taskId: string;
+  start: { lon: number; lat: number; alt: number };
+  goal: { lon: number; lat: number; alt: number };
+  flightAltitude?: number;
+  gridResolution?: number;
+  searchMargin?: number;
+  radiusScale?: number;
+  algorithm?: 'astar' | 'rrt';
+  speed?: number;
+}
 
 export const nodeApi = {
-  /** 执行 Agent 任务 */
-  executeAgentTask(params: AgentTaskRequest) {
-    return http.post<AgentTaskResponse>('/agent/execute', params).then(r => r.data);
-  },
-
-  /** 注册无人机 */
-  createUav(params: CreateUavRequest) {
-    return http.post<UavResponse>('/uavs', params).then(r => r.data);
-  },
-
-  /** 列出无人机 */
-  listUavs(status?: string) {
-    return http.get('/uavs', { params: { status } }).then(r => r.data);
-  },
-
-  /** 查询无人机 */
-  getUav(id: string) {
-    return http.get(`/uavs/${id}`).then(r => r.data);
-  },
-
-  /** 健康检查 */
   health() {
-    return http.get('/health').then(r => r.data);
+    return http.get<{ status: string }>('/health').then((r) => r.data);
+  },
+
+  listAirspaceModels() {
+    return http.get<AirspaceModel[]>('/airspace/models').then((r) => r.data);
+  },
+
+  getAirspaceModel(modelId: string) {
+    return http.get<AirspaceModelDetail>(`/airspace/models/${modelId}`).then((r) => r.data);
+  },
+
+  clearance(modelId: string, lon: number, lat: number) {
+    return http
+      .get<ClearanceResult>(`/airspace/models/${modelId}/clearance`, { params: { lon, lat } })
+      .then((r) => r.data);
+  },
+
+  plan(params: PlanParams) {
+    return http.post<PlanResult>('/airspace/plan', params).then((r) => r.data);
+  },
+
+  parseInstruction(instruction: string, options: { execute?: boolean; algorithm?: string } = {}) {
+    return http
+      .post<ParseResult>('/nl/parse', {
+        instruction,
+        execute: options.execute ?? false,
+        ...(options.algorithm ? { algorithm: options.algorithm } : {}),
+      })
+      .then((r) => r.data);
   },
 };
+
+/** 统一提取 NestJS / Python 的错误文案 */
+export function errorText(err: unknown): string {
+  if (typeof err === 'object' && err !== null) {
+    const e = err as {
+      response?: { data?: { message?: unknown; detail?: unknown } };
+      message?: string;
+    };
+    const data = e.response?.data;
+    if (data) {
+      const raw = data.message ?? data.detail;
+      if (typeof raw === 'string') return raw;
+      if (Array.isArray(raw)) {
+        return raw
+          .map((item) => (typeof item === 'string' ? item : JSON.stringify(item)))
+          .join('；');
+      }
+    }
+    if (e.message) return e.message;
+  }
+  return '请求失败';
+}

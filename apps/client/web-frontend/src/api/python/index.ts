@@ -1,38 +1,133 @@
-// Python 后端 API 客户端 — 调用算法计算（路径规划、任务分配、风险评估等）
+// Python 后端 API 客户端 — 6 大业务模块
+//
+// 走 Vite 代理 /api/python → :8000/api/v1（见 vite.config.ts）。
 
 import { createHttpClient } from '../http';
-import type { PlanRequest, PlanResponse, AllocateRequest, AllocateResponse } from '@st-risk/shared-ts';
+import type { AdaptabilityResult, AllocationResult, RiskAssessmentResult, Uav } from '../types';
 
-const http = createHttpClient('/api/python');
+const http = createHttpClient('/api/python', 120000);
+
+export interface TaskPayload {
+  id: string;
+  position: { x: number; y: number; z: number };
+  priority: string;
+  payload_weight: number;
+  time_limit: number | null;
+}
 
 export const pythonApi = {
-  /** 航线规划 */
-  planPath(params: PlanRequest) {
-    return http.post<PlanResponse>('/paths/plan', params).then(r => r.data);
+  async health() {
+    return (await http.get<{ status: string }>('/health')).data;
   },
 
-  /** 任务分配 */
-  allocateTasks(params: AllocateRequest) {
-    return http.post<AllocateResponse>('/tasks/allocate', params).then(r => r.data);
+  // ① 无人机资源
+  async listUavs() {
+    const { data } = await http.get<{ uavs: Uav[]; total: number }>('/uavs');
+    return data;
+  },
+  async createUav(payload: {
+    id: string;
+    position: { x: number; y: number; z: number };
+    speed: number;
+    max_payload: number;
+    battery: number;
+  }) {
+    const { data } = await http.post<{ uav: Uav }>('/uavs', payload);
+    return data.uav;
+  },
+  async updateUavStatus(id: string, status: string) {
+    const { data } = await http.patch<{ uav: Uav }>(`/uavs/${encodeURIComponent(id)}/status`, { status });
+    return data.uav;
+  },
+  async deleteUav(id: string) {
+    await http.delete(`/uavs/${encodeURIComponent(id)}`);
+  },
+  async uavSnapshot(id: string) {
+    const { data } = await http.get(`/uavs/${encodeURIComponent(id)}/snapshot`);
+    return data;
   },
 
-  /** 风险评估 */
-  assessRisk(params: Record<string, unknown>) {
-    return http.post('/risk/assess', params).then(r => r.data);
+  // ② 任务适配
+  async evaluateAdaptability(payload: {
+    uav_id?: string;
+    uav?: Uav;
+    task: TaskPayload;
+    min_battery_reserve?: number;
+  }) {
+    const { data } = await http.post<{ result: AdaptabilityResult }>('/adaptability/evaluate', payload);
+    return data.result;
+  },
+  async batchAdaptability(payload: {
+    uavs: Uav[];
+    task: TaskPayload;
+    min_battery_reserve?: number;
+  }) {
+    const { data } = await http.post<{ results: AdaptabilityResult[]; best_uav_id: string | null }>(
+      '/adaptability/batch',
+      payload,
+    );
+    return data;
   },
 
-  /** 适配评估 */
-  evaluateAdaptability(params: Record<string, unknown>) {
-    return http.post('/adaptability/evaluate', params).then(r => r.data);
+  // ③ 风险评估
+  async assessRisk(payload: {
+    uav: Uav;
+    task: TaskPayload;
+    obstacles?: Array<{ center: { x: number; y: number; z: number }; radius: number }>;
+    weather_factor?: number;
+  }) {
+    const { data } = await http.post<RiskAssessmentResult>('/risk/assess', payload);
+    return data;
   },
 
-  /** 列出路径规划算法 */
-  listPathAlgorithms() {
-    return http.get('/paths/algorithms').then(r => r.data);
+  // ④ 任务分配
+  async allocate(payload: {
+    uavs: Uav[];
+    tasks: TaskPayload[];
+    algorithm?: string;
+    params?: Record<string, unknown> | null;
+    stations?: Array<{ id: string; position: { x: number; y: number; z: number }; power: number; slots: number }>;
+    sigma?: number;
+    energy_strategy?: string;
+  }) {
+    const { data } = await http.post<AllocationResult>('/tasks/allocate', payload);
+    return data;
+  },
+  async listAllocationAlgorithms() {
+    const { data } = await http.get<Array<{ name: string; description: string }>>('/tasks/algorithms');
+    return data;
   },
 
-  /** 列出任务分配算法 */
-  listAllocationAlgorithms() {
-    return http.get('/tasks/algorithms').then(r => r.data);
+  // ⑤ 航线规划（前端默认走 Node /airspace/plan，这里保留直连能力）
+  async listPathAlgorithms() {
+    const { data } = await http.get<Array<{ name: string; description: string }>>('/paths/algorithms');
+    return data;
+  },
+
+  // ⑥ 飞行监控
+  async monitoringOverview() {
+    const { data } = await http.get<{ active_uavs: number }>('/monitoring/overview');
+    return data;
+  },
+  async track(uavId: string, limit = 100) {
+    const { data } = await http.get(`/monitoring/track/${encodeURIComponent(uavId)}`, { params: { limit } });
+    return data;
+  },
+  async alerts(uavId: string) {
+    const { data } = await http.get(`/monitoring/alerts/${encodeURIComponent(uavId)}`);
+    return data as { uav_id: string; alerts: string[] };
+  },
+  async submitSnapshot(payload: {
+    uav_id: string;
+    x: number;
+    y: number;
+    z?: number;
+    battery_remaining: number;
+    speed: number;
+    heading: number;
+    timestamp: number;
+  }) {
+    const { data } = await http.post('/monitoring/snapshot', payload);
+    return data as { has_anomaly: boolean; alerts: string[] };
   },
 };
