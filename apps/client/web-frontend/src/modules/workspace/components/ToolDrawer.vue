@@ -305,7 +305,14 @@ const tabs = [
 
 const active = ref<(typeof tabs)[number]['key']>('plan');
 const localError = ref('');
-const allocAlgorithm = ref('hungarian');
+// 和对话链路共用同一个算法选择，避免「工具里选了 cw，对话还是 hungarian」
+const allocAlgorithm = computed({
+  get: () => mission.draft.allocationAlgorithm,
+  set: (value: string) => {
+    mission.draft.allocationAlgorithm = value as typeof mission.draft.allocationAlgorithm;
+    void mission.persist();
+  },
+});
 const payloadWeight = ref(2);
 const reserve = ref(0.2);
 const weather = ref(0);
@@ -350,7 +357,10 @@ function taskName(id: string): string {
 async function runPlan() {
   localError.value = '';
   try {
+    // 手动规划不属于任何已识别任务，清掉任务栏高亮，避免地图和左侧对不上
+    mission.activeTaskId = null;
     await mission.runPlan();
+    await mission.persist();
   } catch (err) {
     localError.value = errorText(err);
   }

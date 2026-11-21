@@ -33,6 +33,34 @@
       <div v-if="session.spaces.length === 0" class="space-empty">还没有工程</div>
     </div>
 
+    <template v-if="mission.tasks.length > 0">
+      <div class="section-label task-label">
+        任务
+        <span class="label-count">{{ mission.tasks.length }}</span>
+      </div>
+      <div class="task-list">
+        <button
+          v-for="(task, index) in mission.tasks"
+          :key="task.id"
+          class="task-item"
+          :class="{ active: task.id === mission.activeTaskId }"
+          @click="pickTask(task.id)"
+        >
+          <div class="task-head">
+            <span class="task-no">任务{{ cnNum(index) }}</span>
+            <span class="task-title ellipsis">{{ task.title }}</span>
+          </div>
+          <div class="task-meta">
+            <span class="task-kind">{{ task.kind === 'allocation' ? '投送' : '航线' }}</span>
+            <span class="mono ellipsis">{{ task.assignee ?? task.uavId }}</span>
+            <span v-if="task.status === 'pending'" class="task-state">规划中</span>
+            <span v-else-if="task.status === 'failed'" class="task-state fail">失败</span>
+            <span v-else-if="task.plan" class="task-state mono">{{ fmtDistance(task.plan.plan.totalDistance) }}</span>
+          </div>
+        </button>
+      </div>
+    </template>
+
     <div class="sidebar-foot">
       <div class="foot-row">
         <span class="dot" :class="fleet.nodeOnline ? 'ok' : 'danger'"></span>
@@ -49,6 +77,7 @@
 import { useSessionStore } from '../stores/session';
 import { useFleetStore } from '../stores/fleet';
 import { useMissionStore } from '../stores/mission';
+import { fmtDistance } from '../lib/format';
 
 defineProps<{ open: boolean }>();
 const emit = defineEmits<{ select: []; created: [] }>();
@@ -85,6 +114,19 @@ async function openSpace(id: string) {
     await fleet.selectModel(modelId);
   }
   emit('select');
+}
+
+const CN_NUM = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
+
+function cnNum(index: number): string {
+  return CN_NUM[index] ?? String(index + 1);
+}
+
+/** 点任务：只显示这条任务的航线，其它航线全部清掉。
+ *  注意不要发 select 事件 —— 那是「切换工程」的语义，
+ *  父组件收到后会再用旧 state 恢复一次，把刚选的任务覆盖回去。 */
+function pickTask(id: string) {
+  void mission.selectTask(id);
 }
 </script>
 
@@ -163,9 +205,103 @@ async function openSpace(id: string) {
   min-width: 200px;
 }
 .space-list {
-  flex: 1;
+  flex: 0 1 auto;
+  max-height: 32%;
   overflow-y: auto;
   min-width: 200px;
+}
+.task-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-top: 1px solid var(--line);
+  margin-top: 8px;
+  padding-top: 12px;
+}
+.label-count {
+  font-size: 9.5px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 20px;
+  background: var(--brand-soft);
+  color: var(--brand);
+}
+.task-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  min-width: 200px;
+  padding-bottom: 4px;
+}
+.task-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  border-radius: 9px;
+  padding: 7px 8px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.task-item:hover {
+  background: rgba(15, 23, 42, 0.04);
+}
+.task-item.active {
+  background: var(--brand-soft);
+}
+.task-head {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+}
+.task-no {
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: var(--brand);
+  background: rgba(37, 99, 235, 0.08);
+  border-radius: 5px;
+  padding: 1px 4px;
+}
+.task-item.active .task-no {
+  background: rgba(37, 99, 235, 0.16);
+}
+.task-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text);
+  font-weight: 500;
+}
+.task-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 2px;
+  font-size: 10px;
+  color: var(--muted);
+  min-width: 0;
+}
+.task-kind {
+  flex: 0 0 auto;
+  color: #64748b;
+}
+.task-meta .mono {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.task-state {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: #0f766e;
+}
+.task-state.fail {
+  color: #b91c1c;
 }
 .space-item {
   width: 100%;

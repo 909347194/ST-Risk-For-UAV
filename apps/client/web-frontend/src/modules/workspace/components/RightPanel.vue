@@ -17,6 +17,16 @@
         </div>
       </div>
 
+      <div class="algo-row">
+        <span class="algo-label">分配算法</span>
+        <select v-model="mission.draft.allocationAlgorithm" class="select algo-select">
+          <option value="hungarian">hungarian</option>
+          <option value="auction">auction</option>
+          <option value="cw">cw</option>
+          <option value="de">de</option>
+        </select>
+      </div>
+
       <div v-if="mission.lastAction" class="action" :class="mission.lastAction.status">
         <div class="action-top">
           <span class="dot" :class="mission.lastAction.status === 'ok' ? 'ok' : 'danger'"></span>
@@ -253,6 +263,25 @@ function sendExample(text: string) {
   display: grid;
   grid-template-columns: 1fr;
   gap: 6px;
+}
+.algo-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.algo-label {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--muted);
+}
+.algo-select {
+  height: 26px;
+  width: auto;
+  min-width: 96px;
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  padding: 0 6px;
 }
 .mini {
   background: var(--panel-soft);

@@ -57,9 +57,11 @@ const editingUavId = ref<string | null>(null);
 
 onMounted(async () => {
   await session.boot();
+  // 先把任务/航线恢复出来：fleet.boot() 要等接口，若放在它后面，
+  // 用户在这几秒内点选的任务会被旧状态覆盖回去。
+  mission.restore(session.loadedState);
   const savedModel = (session.loadedState?.modelId as string | undefined) ?? undefined;
   await fleet.boot(savedModel);
-  mission.restore(session.loadedState);
 });
 
 function onSpaceChanged() {

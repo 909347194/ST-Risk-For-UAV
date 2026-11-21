@@ -438,6 +438,9 @@ function drawDraft() {
   const source = draftSource;
   if (!source) return;
   source.entities.removeAll();
+  // 只有在地图上选点时才画草稿点：否则那两个默认点会长期停在布达拉宫，
+  // 和真实航线混在一起，看起来像「起点永远在布达拉宫」。
+  if (!mission.picking) return;
   const alt = mission.draft.flightAltitude;
   source.entities.add({
     position: cartesian(mission.draft.start.lon, mission.draft.start.lat, alt),
@@ -532,7 +535,7 @@ onMounted(() => {
     { deep: true, immediate: true },
   );
   watch(
-    () => [mission.draft.start, mission.draft.goal, mission.draft.flightAltitude],
+    () => [mission.draft.start, mission.draft.goal, mission.draft.flightAltitude, mission.picking],
     () => drawDraft(),
     { deep: true, immediate: true },
   );

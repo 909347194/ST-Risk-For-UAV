@@ -26,6 +26,27 @@ export interface TaskPoint {
   priority: string;
 }
 
+export type MissionTaskKind = 'route' | 'allocation';
+
+/** 一个「任务」= 一句话识别出来的作业，带自己的航线；点它只显示它的航线 */
+export interface MissionTask {
+  id: string;
+  /** AI 归纳的短名，如「布达拉宫 → 八廓街」「大昭寺」 */
+  title: string;
+  kind: MissionTaskKind;
+  instruction: string;
+  createdAt: string;
+  start: { lon: number; lat: number };
+  goal: { lon: number; lat: number };
+  alt: number;
+  uavId: string;
+  algorithm: 'astar' | 'rrt';
+  /** 该任务的航线；未规划过为 null，点选时按需补算 */
+  plan: PlanResult | null;
+  assignee: string | null;
+  status: 'ready' | 'pending' | 'failed';
+}
+
 export interface LastAction {
   title: string;
   status: 'ok' | 'fail';
@@ -42,6 +63,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     goal: { ...DEFAULT_GOAL },
     flightAltitude: 80,
     algorithm: 'astar' as 'astar' | 'rrt',
+    /** 任务分配算法：对话与工具面板共用同一份选择 */
+    allocationAlgorithm: 'hungarian' as 'hungarian' | 'auction' | 'de' | 'cw',
     speed: 12,
     searchMargin: 150,
     taskId: 'task-01',
@@ -53,6 +76,9 @@ export const useMissionStore = defineStore('workspace-mission', () => {
   const risk = ref<Record<string, unknown> | null>(null);
   const parseResult = ref<ParseResult | null>(null);
   const taskPoints = ref<TaskPoint[]>([]);
+  /** 左侧「任务」栏的数据源：每次识别到任务就追加一条 */
+  const tasks = ref<MissionTask[]>([]);
+  const activeTaskId = ref<string | null>(null);
   const clearance = ref<ClearanceResult | null>(null);
   const picking = ref<PickTarget>(null);
   const busy = ref<'' | 'plan' | 'parse' | 'allocate' | 'adapt' | 'risk' | 'monitor'>('');
@@ -75,6 +101,106 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     return localToLonLat(uav.position.x, uav.position.y, fleet.frame);
   }
 
+  /** 没指定起点时从有机可飞：当前选中机 → 任一架在队机 */
+  function preferredStartLonLat(): { lon: number; lat: number } | null {
+    const fleet = useFleetStore();
+    const picked = selectedUavLonLat();
+    if (picked) return picked;
+    const fallback = fleet.uavs.find((u) => u.status !== 'offline') ?? fleet.uavs[0];
+    if (!fallback) return null;
+    return localToLonLat(fallback.position.x, fallback.position.y, fleet.frame);
+  }
+
+  function uavLonLat(id: string | null | undefined): { lon: number; lat: number } | null {
+    if (!id) return null;
+    const fleet = useFleetStore();
+    const uav = fleet.uavs.find((u) => u.id === id);
+    if (!uav) return null;
+    return localToLonLat(uav.position.x, uav.position.y, fleet.frame);
+  }
+
+  /** 把 NL 解析出的任务压成一句短标题：优先用地名，去掉「起飞/抵达/任务」这类后缀 */
+  function summarize(parsedTasks: Array<{ name: string; place?: string | null }>, text: string): string {
+    const clean = (item: { name: string; place?: string | null }) =>
+      String(item.place || item.name || '')
+        .replace(/(起飞点|到达点|目的地|作业点|任务|起飞|抵达|到达|出发|降落|返航)$/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const names = parsedTasks.map(clean).filter(Boolean);
+    if (names.length >= 2) return `${names[0]} → ${names[names.length - 1]}`;
+    if (names.length === 1) return names[0];
+    return text.replace(/\s+/g, ' ').slice(0, 14);
+  }
+
+  function addTask(input: Omit<MissionTask, 'id' | 'createdAt'>): MissionTask {
+    const task: MissionTask = {
+      ...input,
+      id: `t-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 6)}`,
+      createdAt: new Date().toISOString(),
+    };
+    tasks.value.push(task);
+    return task;
+  }
+
+  function taskTitle(id: string | null): string {
+    if (!id) return '';
+    return tasks.value.find((t) => t.id === id)?.title ?? '';
+  }
+
+  /** 点选任务：只保留这条航线，其它航线一律清掉 */
+  async function selectTask(id: string): Promise<void> {
+    const task = tasks.value.find((t) => t.id === id);
+    if (!task) return;
+    activeTaskId.value = id;
+    plan.value = task.plan;
+    routeVersion.value += 1;
+    draft.start = { ...task.start };
+    draft.goal = { ...task.goal };
+    draft.flightAltitude = task.alt;
+    draft.algorithm = task.algorithm;
+
+    if (task.uavId) {
+      const fleet = useFleetStore();
+      if (fleet.uavs.some((u) => u.id === task.uavId)) fleet.selectedUavId = task.uavId;
+    }
+
+    focus.value = {
+      lon: (task.start.lon + task.goal.lon) / 2,
+      lat: (task.start.lat + task.goal.lat) / 2,
+      alt: Math.max(1200, task.plan ? task.plan.plan.totalDistance * 1.4 : 2200),
+      ts: Date.now(),
+    };
+
+    if (task.plan) {
+      // 卡片跟着当前显示的航线走，并把选择结果写回工程，重载后仍停在这一条
+      setLastAction('航线规划', 'ok', `${task.title} · ${fmtDistance(task.plan.plan.totalDistance)} · ${task.plan.plan.waypointCount} 航点`);
+      void persist();
+      return;
+    }
+
+    // 首次点选：按需补一条航线，起点取执行该任务的无人机位置
+    task.status = 'pending';
+    const session = useSessionStore();
+    try {
+      const start = uavLonLat(task.assignee ?? task.uavId) ?? preferredStartLonLat() ?? task.start;
+      const result = await runPlan({ start, goal: task.goal, alt: task.alt, uavId: task.assignee ?? task.uavId, silent: true });
+      task.start = { ...start };
+      task.plan = result;
+      task.status = 'ready';
+      if (activeTaskId.value === id) {
+        plan.value = result;
+        routeVersion.value += 1;
+      }
+      setLastAction('航线规划', 'ok', `${task.title} · ${fmtDistance(result.plan.totalDistance)} · ${result.plan.waypointCount} 航点`);
+      await session.log({ action: '航线规划', status: 'ok', detail: `${task.title} 补算航线` });
+      await persist();
+    } catch (err) {
+      task.status = 'failed';
+      const message = errorText(err);
+      session.pushMessage('assistant', `「${task.title}」的航线没规划出来：${message}`, 'error');
+    }
+  }
+
   function altitudeFromText(text: string): number | null {
     const meter = text.match(/(\d+(?:\.\d+)?)\s*(?:米|m(?![a-z])|公尺)/i);
     if (meter) return Number(meter[1]);
@@ -95,6 +221,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         goal: draft.goal,
         flightAltitude: draft.flightAltitude,
         algorithm: draft.algorithm,
+        allocationAlgorithm: draft.allocationAlgorithm,
         speed: draft.speed,
         searchMargin: draft.searchMargin,
       },
@@ -109,6 +236,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       lastPlanResult: plan.value,
       lastAllocationResult: allocation.value,
       taskPoints: taskPoints.value,
+      tasks: tasks.value,
+      activeTaskId: activeTaskId.value,
       lastAllocation: allocation.value ? allocation.value.allocations : null,
       updatedAt: new Date().toISOString(),
     });
@@ -206,7 +335,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       const result = await pythonApi.allocate({
         uavs: req.uavs,
         tasks: req.tasks,
-        algorithm: req.algorithm ?? 'hungarian',
+        algorithm: req.algorithm ?? draft.allocationAlgorithm,
         stations: req.stations ?? [],
         energy_strategy: req.energy_strategy ?? 'none',
       });
@@ -375,26 +504,44 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       throw new Error('没有从这句话里识别到真实地名，试试「从布达拉宫飞往八廓街，80 米」。');
     }
 
-    let start = { ...DEFAULT_START };
+    // 只说了目的地时，起点取有机可飞的那一架，不再回落到固定在布达拉宫的默认点
+    let start = preferredStartLonLat() ?? { ...DEFAULT_START };
     let goal = { ...DEFAULT_GOAL };
     if (usable.length >= 2) {
       start = { lon: usable[0].poi!.lon, lat: usable[0].poi!.lat };
       goal = { lon: usable[usable.length - 1].poi!.lon, lat: usable[usable.length - 1].poi!.lat };
     } else {
       goal = { lon: usable[0].poi!.lon, lat: usable[0].poi!.lat };
-      const uavPos = selectedUavLonLat();
-      if (uavPos) start = uavPos;
     }
 
-    const alt = altitudeFromText(text) ?? draft.flightAltitude;
-    const route = await runPlan({ start, goal, alt: Math.max(5, Math.min(300, alt)), silent: true });
+    const alt = Math.max(5, Math.min(300, altitudeFromText(text) ?? draft.flightAltitude));
+    const uavId = fleet.selectedUavId ?? fleet.uavs[0]?.id ?? 'uav-01';
+    const route = await runPlan({ start, goal, alt, silent: true });
+
+    // 识别到的任务立刻进左侧「任务」栏，并成为当前显示的任务
+    const task = addTask({
+      title: summarize(usable, text),
+      kind: 'route',
+      instruction: text,
+      start: { ...start },
+      goal: { ...goal },
+      alt,
+      uavId,
+      algorithm: draft.algorithm,
+      plan: route,
+      assignee: uavId,
+      status: 'ready',
+    });
+    activeTaskId.value = task.id;
+    await persist();
 
     const warnings = parsed.warnings.length > 0 ? `\n提示：${parsed.warnings.join('；')}` : '';
     session.pushMessage(
       'assistant',
-      `已规划：${usable[0].name} → ${usable[usable.length - 1].name}，巡航 ${route.flightAltitude ?? alt} m，航程 ${fmtDistance(route.plan.totalDistance)}，预计 ${fmtDuration(route.plan.estimatedTime)}，${route.plan.waypointCount} 个航点。${warnings}`,
+      `【${task.title}】航线已生成：${usable[0].name} → ${usable[usable.length - 1].name}，巡航 ${route.flightAltitude ?? alt} m，航程 ${fmtDistance(route.plan.totalDistance)}，预计 ${fmtDuration(route.plan.estimatedTime)}，${route.plan.waypointCount} 个航点。左侧任务栏点它可随时回看这条航线。${warnings}`,
       'plan',
       {
+        taskId: task.id,
         distance: route.plan.totalDistance,
         duration: route.plan.estimatedTime,
         waypoints: route.plan.waypointCount,
@@ -425,23 +572,50 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     }));
     focus.value = { lon: usable[0].poi!.lon, lat: usable[0].poi!.lat, alt: 2600, ts: Date.now() };
 
+    // 话里没点名算法时，用界面上选中的那个，而不是永远 hungarian
+    const explicitAlgorithm = /(匈牙利|拍卖|蚁群|差分|hungarian|auction|\bcw\b|\bde\b)/i.test(text);
+    const algorithm = explicitAlgorithm ? parsed.request.algorithm : draft.allocationAlgorithm;
+
     const result = await runAllocation({
       uavs: parsed.request.uavs as unknown as Uav[],
       tasks: parsed.request.tasks,
-      algorithm: parsed.request.algorithm,
+      algorithm,
       stations: parsed.request.stations,
       energy_strategy: parsed.request.energy_strategy,
+    });
+
+    // 每个识别到的任务都进左侧任务栏；点它才显示对应无人机到该点的航线
+    const created: MissionTask[] = usable.map((t) => {
+      const assignee = result.allocations.find((a) => a.task_id === t.id)?.uav_id ?? null;
+      const start = uavLonLat(assignee) ?? preferredStartLonLat() ?? { ...draft.start };
+      const alt = Math.max(5, Math.min(300, draft.flightAltitude));
+      return addTask({
+        title: summarize([t], text),
+        kind: 'allocation',
+        instruction: text,
+        start: { ...start },
+        goal: { lon: t.poi!.lon, lat: t.poi!.lat },
+        alt,
+        uavId: assignee ?? fleet.selectedUavId ?? 'uav-01',
+        algorithm: draft.algorithm,
+        plan: null,
+        assignee,
+        status: 'ready',
+      });
     });
 
     const lines = result.allocations.map((a) => `${a.uav_id} → ${a.task_id}（代价 ${a.estimated_cost.toFixed(0)}）`);
     const unassigned = result.unassigned_tasks.length > 0 ? `\n未分配：${result.unassigned_tasks.join('、')}` : '';
     session.pushMessage(
       'assistant',
-      `识别到 ${usable.length} 个任务（${usable.map((t) => `${t.name}/${PRIORITY_TEXT[t.priority] ?? t.priority}`).join('、')}），算法 ${result.algorithm_used}。\n${lines.join('\n')}${unassigned}`,
+      `识别到 ${usable.length} 个任务（${usable.map((t) => `${t.name}/${PRIORITY_TEXT[t.priority] ?? t.priority}`).join('、')}），算法 ${result.algorithm_used}。\n${lines.join('\n')}${unassigned}\n已加入左侧任务栏，点任意一条即可查看该任务的航线。`,
       'allocate',
-      { allocations: result.allocations.length, unassigned: result.unassigned_tasks.length },
+      { allocations: result.allocations.length, unassigned: result.unassigned_tasks.length, algorithm: result.algorithm_used },
     );
     void fleet.loadUavs();
+
+    // 默认展开第一个任务，避免“分配完却没有航线”
+    if (created.length > 0) await selectTask(created[0].id);
   }
 
   function restore(state: Record<string, unknown> | null) {
@@ -452,6 +626,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       if (savedDraft.goal) draft.goal = savedDraft.goal;
       if (savedDraft.flightAltitude) draft.flightAltitude = savedDraft.flightAltitude;
       if (savedDraft.algorithm) draft.algorithm = savedDraft.algorithm;
+      if (savedDraft.allocationAlgorithm) draft.allocationAlgorithm = savedDraft.allocationAlgorithm;
       if (savedDraft.speed) draft.speed = savedDraft.speed;
       if (savedDraft.searchMargin) draft.searchMargin = savedDraft.searchMargin;
     }
@@ -474,6 +649,14 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     if (Array.isArray(state.taskPoints)) {
       taskPoints.value = state.taskPoints as TaskPoint[];
     }
+    if (Array.isArray(state.tasks)) {
+      tasks.value = state.tasks as MissionTask[];
+      const active = (state.activeTaskId as string | null) ?? tasks.value[tasks.value.length - 1]?.id ?? null;
+      activeTaskId.value = active;
+      const current = tasks.value.find((t) => t.id === active);
+      plan.value = current?.plan ?? null;
+      routeVersion.value += 1;
+    }
   }
 
   function clearAll() {
@@ -483,6 +666,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     risk.value = null;
     parseResult.value = null;
     taskPoints.value = [];
+    tasks.value = [];
+    activeTaskId.value = null;
     clearance.value = null;
     lastAction.value = null;
     routeVersion.value += 1;
@@ -496,6 +681,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     risk,
     parseResult,
     taskPoints,
+    tasks,
+    activeTaskId,
     clearance,
     picking,
     busy,
@@ -514,6 +701,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     restore,
     clearAll,
     persist,
+    selectTask,
+    taskTitle,
     selectedUavLonLat,
     taskFromDraft,
     toLocalPoint,
