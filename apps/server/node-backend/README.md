@@ -39,6 +39,13 @@ pnpm run db:migrate    # 执行迁移
 
 服务默认运行在 http://localhost:3000，API 前缀 `/api/v1`。
 
+> **`dev` 为什么不用 `nest start --watch`**：`nest-cli.json` 开着 `deleteOutDir`，启动时会清空 `dist`；
+> 而 `tsconfig` 是 `incremental`、`tsconfig.tsbuildinfo` 又落在 `dist` 外面，tsc 认为产物都是最新的，
+> 于是一个文件都不发 → 启动报 `Cannot find module ...\dist\main`。另外 `@/*` 别名在运行期没人改写。
+>
+> 所以 `dev` 走 `scripts/dev.cjs`：删掉 `tsconfig.tsbuildinfo` → 全量编译一次（含 `tsc-alias`）→
+> 并行跑 `tsc --watch` + `tsc-alias --watch` + `node --watch dist/main.js`（挂 `scripts/alias-register.cjs` 兜底别名）。
+
 ## 架构
 
 ### 请求流转

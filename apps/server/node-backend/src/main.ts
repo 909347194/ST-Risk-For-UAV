@@ -48,7 +48,17 @@ async function bootstrap() {
 
   const port = process.env.PORT || process.env.NODE_API_PORT || 3000;
 
-  await app.listen(port as number);
+  try {
+    await app.listen(port as number);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EADDRINUSE') {
+      console.error(
+        `  [ERR] 端口 ${port} 已被占用：多半是另一个 dev/生产实例还没退。` +
+          `\n        先关掉旧的那个，或换端口启动，例如 NODE_API_PORT=3001 pnpm dev`,
+      );
+    }
+    throw err;
+  }
 
   printInfo(port);
 
