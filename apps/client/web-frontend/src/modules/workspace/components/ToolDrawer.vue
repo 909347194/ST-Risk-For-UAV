@@ -45,7 +45,16 @@
         <div class="grid-2">
           <div class="field">
             <label>巡航高度 (m)</label>
-            <input v-model.number="mission.draft.flightAltitude" class="input" type="number" step="5" />
+            <input
+              v-model.number="mission.draft.flightAltitude"
+              class="input"
+              type="number"
+              step="5"
+              min="10"
+              max="120"
+              title="pp1 真高带 10–120 m，越界会被拒"
+            />
+            <span class="hint">真高带 10–120 m</span>
           </div>
           <div class="field">
             <label>搜索余量 (m)</label>
@@ -539,6 +548,12 @@ watch(
 </script>
 
 <style scoped>
+.hint {
+  display: block;
+  margin-top: 3px;
+  font-size: 9.5px;
+  color: var(--muted);
+}
 .drawer {
   position: fixed;
   top: 54px;

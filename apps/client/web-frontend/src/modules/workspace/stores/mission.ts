@@ -18,6 +18,14 @@ import { useSessionStore } from './session';
 import { localToLonLat, lonLatToLocal } from '../lib/geo';
 import { fmtDistance, fmtDuration, PRIORITY_TEXT } from '../lib/format';
 
+/** pp1 的真高带（agl_min_m=10 / agl_max_m=120），越界会直接 out_of_flight_band 502 */
+const ALT_MIN_M = 10;
+const ALT_MAX_M = 120;
+
+function clampAlt(value: number): number {
+  return Math.max(ALT_MIN_M, Math.min(ALT_MAX_M, value));
+}
+
 export type PickTarget = 'start' | 'goal' | null;
 
 export interface TaskPoint {
@@ -344,7 +352,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
 
     const start = overrides?.start ?? draft.start;
     const goal = overrides?.goal ?? draft.goal;
-    const alt = Math.max(5, Math.min(300, overrides?.alt ?? draft.flightAltitude));
+    const alt = clampAlt(overrides?.alt ?? draft.flightAltitude);
     const uavId = overrides?.uavId ?? fleet.selectedUavId ?? 'uav-01';
     const speed = fleet.uavs.find((u) => u.id === uavId)?.speed ?? draft.speed;
 
@@ -605,7 +613,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       goal = { lon: usable[0].poi!.lon, lat: usable[0].poi!.lat };
     }
 
-    const alt = Math.max(5, Math.min(300, altitudeFromText(text) ?? draft.flightAltitude));
+    const alt = clampAlt(altitudeFromText(text) ?? draft.flightAltitude);
     const uavId = fleet.selectedUavId ?? fleet.uavs[0]?.id ?? 'uav-01';
     const route = await runPlan({ start, goal, alt, silent: true });
 
@@ -708,7 +716,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     if (usable.length < 2) throw new Error('单机巡回至少需要两个真实地名，试试「派一架无人机巡航大昭寺、八廓街」。');
     if (!fleet.model) throw new Error('空域模型未加载');
 
-    const alt = Math.max(5, Math.min(300, altitudeFromText(text) ?? draft.flightAltitude));
+    const alt = clampAlt(altitudeFromText(text) ?? draft.flightAltitude);
     const returnHome = parsed.returnHome !== false;
     const stops = usable.map((t) => ({
       name: String(t.poi!.name).split(/\s+/)[0] || t.name,
@@ -833,7 +841,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     const created: MissionTask[] = usable.map((t) => {
       const assignee = result.allocations.find((a) => a.task_id === t.id)?.uav_id ?? null;
       const start = uavLonLat(assignee) ?? preferredStartLonLat() ?? { ...draft.start };
-      const alt = Math.max(5, Math.min(300, draft.flightAltitude));
+      const alt = clampAlt(draft.flightAltitude);
       return addTask({
         title: summarize([t], text),
         kind: 'allocation',
