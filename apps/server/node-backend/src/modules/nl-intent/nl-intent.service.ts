@@ -103,6 +103,17 @@ export interface ParseResult {
   unsupported: boolean;
   unsupportedReason: string | null;
   warnings: string[];
+  /** 自然语言里提到的机数（"一架"→1）；没说则为 null */
+  uavCount: number | null;
+  /**
+   * 单机多目标巡回：一句话里说「一架 / 同一架」且给了 ≥2 个任务点。
+   * 这种场景不该丢给分配器分车（会被拆成 2~N 架），而应由一架机依次飞完。
+   */
+  singleCraftTour: boolean;
+  /** 巡回结束后是否补返航段（用户说"不用回来"时为 false） */
+  returnHome: boolean;
+  /** 本次解析是否降级成规则兜底（LLM 没吐 emit_plan） */
+  degraded: boolean;
   /** execute=true 时附上 Python 分配结果 */
   allocation?: unknown;
 }
@@ -155,8 +166,12 @@ export class NlIntentService {
   ): Promise<ParseResult> {
     const warnings: string[] = [];
 
-    // ── 1. LLM 理解 ─────────────────────────────────────────
-    const args = await this.callLlm(instruction);
+    // ── 1. LLM 理解（失败时规则兜底，保证一句话不会整单报错）────────
+    const llm = await this.callLlm(instruction);
+    const args = llm.args;
+    if (llm.degraded) {
+      warnings.push('模型没有返回 emit_plan（回复为空或格式不对），本次用地名库规则兜底解析');
+    }
 
     // ── 2. 不支持维度（先判前置，不污染后续）────────────────
     let unsupportedReason: string | null = args.unsupported_reason ?? null;
@@ -179,7 +194,7 @@ export class NlIntentService {
     }
     if (args.scenario.return_mode && args.scenario.return_mode !== 'open') {
       warnings.push(
-        `return_mode=${args.scenario.return_mode} 仅作场景描述：分配器不计算返航航段，航程需在航线规划阶段补`,
+        `return_mode=${args.scenario.return_mode} 分配器本身不算返航：返航段需由 /airspace/plan-route 的 returnToStart 补`,
       );
     }
     if (args.scenario.time_windows === true) {
@@ -194,12 +209,7 @@ export class NlIntentService {
     if (uavs.length === 0) {
       warnings.push('数据库中无 idle 状态的无人机，request.uavs 为空（Python 会返回 422）');
     }
-    const mentioned = uavCountInText(instruction);
-    if (mentioned !== null && mentioned !== uavs.length) {
-      warnings.push(
-        `自然语言提到 ${mentioned} 架，但库中 idle 无人机 ${uavs.length} 架 —— 实际按 ${uavs.length} 架分配`,
-      );
-    }
+    const mentionedCount = uavCountInText(instruction);
     if (args.scenario.charging === true && stations.length === 0) {
       warnings.push('自然语言提到充电/换电，但库中无充电站，已按 stations 为空处理');
     }
@@ -282,6 +292,23 @@ export class NlIntentService {
       warnings.push('未从自然语言识别到任务，request.tasks 为空（Python 会返回 422）');
     }
 
+    // ── 4.5 单机巡回判定 ────────────────────────────────────
+    // 「只派一架无人机巡航 A、B、C」的语义是**一架机依次飞完三个点**，
+    // 不能当三个独立任务丢给分配器 —— 那会被 CW/匈牙利拆成多架。
+    const mentioned = uavCountInText(instruction);
+    const singleCraftTour = tasks.length >= 2 && mentioned === 1;
+    const returnHome = singleCraftTour && args.scenario.return_mode !== 'open';
+    if (singleCraftTour) {
+      warnings.push(
+        `按单机多点巡回处理：1 架无人机依次飞 ${tasks.length} 个点` +
+          `${returnHome ? '，末尾自动补返航段' : '，不返航'}（不再按多机分车）`,
+      );
+    } else if (mentioned !== null && mentioned !== uavs.length) {
+      warnings.push(
+        `自然语言提到 ${mentioned} 架，但库中 idle 无人机 ${uavs.length} 架 —— 实际按 ${uavs.length} 架分配`,
+      );
+    }
+
     // 写回 tasks 表：任务点变成可追溯的主数据，allocation_items.task_id 不再悬空
     if (tasks.length > 0) {
       try {
@@ -347,11 +374,19 @@ export class NlIntentService {
       unsupported,
       unsupportedReason,
       warnings,
+      uavCount: mentioned,
+      singleCraftTour,
+      returnHome,
+      degraded: llm.degraded,
     };
 
     // ── 8. 可选：直接代调 Python ────────────────────────────
     if (options.execute) {
-      if (uavs.length === 0 || tasks.length === 0) {
+      if (singleCraftTour) {
+        warnings.push(
+          '单机巡回不调分配器（会被拆成多架）：航线请走 /airspace/plan-route，一次规划完所有停靠点',
+        );
+      } else if (uavs.length === 0 || tasks.length === 0) {
         warnings.push('execute 已跳过：uavs 或 tasks 为空，Python 会直接 422');
       } else {
         result.allocation = await this.pythonClient.allocateTasks(
@@ -382,11 +417,41 @@ export class NlIntentService {
     return { pop_size: 40, generations: 60 };
   }
 
-  /** 调 pi-ai，取出 emit_plan 工具调用参数 */
-  private async callLlm(instruction: string): Promise<EmitPlanArgs> {
+  /**
+   * 调 pi-ai，取出 emit_plan 工具调用参数。
+   *
+   * deepseek-flash 偶发「只回空文本、不吐 tool call」，一次失败不代表句子没法解析，
+   * 所以这里：① 先原样重试一次（带一句"请直接调用工具"的提示）；
+   * ② 仍失败就用 POI 词典规则兜底，保证对话永远能出结果。
+   */
+  private async callLlm(instruction: string): Promise<{ args: EmitPlanArgs; degraded: boolean }> {
+    let lastErr: Error | null = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        return { args: await this.invokeLlm(instruction, attempt > 0), degraded: false };
+      } catch (err) {
+        lastErr = err as Error;
+        this.logger.warn(`LLM 解析第 ${attempt + 1} 次失败: ${lastErr.message}`);
+        // 超时再重试只会把延迟翻倍，直接走兜底
+        if (err instanceof LlmTimeoutError) break;
+      }
+    }
+
+    const ruled = await this.ruleParse(instruction);
+    if (ruled) {
+      this.logger.warn('LLM 未产出 emit_plan，已按 POI 词典规则兜底解析');
+      return { args: ruled, degraded: true };
+    }
+    throw lastErr ?? new LlmInvalidOutputError('模型未返回可解析结果');
+  }
+
+  private async invokeLlm(instruction: string, nudge: boolean): Promise<EmitPlanArgs> {
+    const content = nudge
+      ? `${instruction}\n\n（上一次你没有调用 emit_plan。请立刻调用 emit_plan 工具，不要输出任何文字说明。）`
+      : instruction;
     const context = {
       systemPrompt: NL_INTENT_SYSTEM_PROMPT,
-      messages: [{ role: 'user' as const, content: instruction, timestamp: Date.now() }],
+      messages: [{ role: 'user' as const, content, timestamp: Date.now() }],
       tools: [await getEmitPlanTool()],
     };
 
@@ -417,6 +482,41 @@ export class NlIntentService {
       throw new LlmInvalidOutputError('emit_plan 参数缺少 scenario 字段');
     }
     return args;
+  }
+
+  /**
+   * 规则兜底：从原文里按地名库最长匹配抠出地名 + 机数 + 返航/充电等关键词。
+   * 只覆盖"给几个点、派几架、要不要回来"这类主路径，复杂的场景识别仍靠模型。
+   */
+  private async ruleParse(instruction: string): Promise<EmitPlanArgs | null> {
+    const places = await this.poiRepo.matchInText(instruction);
+    if (places.length === 0) return null;
+
+    const single = uavCountInText(instruction) === 1 && places.length >= 2;
+    const open = /(不用回来|不返航|单程|一次性投放)/.test(instruction);
+    const depot = /(返航|回基地|返回起点|回机库|回到出发点)/.test(instruction);
+    const evidence: Record<string, string[]> = {};
+    if (single) evidence.access_mode = ['一架'];
+    if (open || depot) evidence.return_mode = [open ? '不用回来' : '返航'];
+    if (/(充电|换电|补电)/.test(instruction)) evidence.charging = ['充电/换电'];
+    if (/(紧急|加急|最急|优先)/.test(instruction)) evidence.priority_mix = ['紧急/优先'];
+
+    return {
+      scenario: {
+        // 一架机跑多个点 = 一机多目标巡回；只有一个点 = 一对一
+        access_mode: places.length > 1 ? 'multi' : 'single',
+        return_mode: open ? 'open' : depot ? 'depot' : null,
+        cooperative: null,
+        has_dependencies: null,
+        time_windows: /(点前|时间窗|deadline|限时)/i.test(instruction) ? true : null,
+        priority_mix: evidence.priority_mix ? true : null,
+        heterogeneous: null,
+        charging: evidence.charging ? true : null,
+        time_budget_ms: null,
+      },
+      tasks: places.map((p) => ({ name: `${p}巡航`, place_name: p })),
+      field_evidence: evidence,
+    };
   }
 }
 

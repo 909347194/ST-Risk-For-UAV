@@ -65,6 +65,38 @@ export interface PlanResult {
   };
 }
 
+/** 多点航线里的一段：去程某个停靠点，或返航段 */
+export interface PlanRouteLeg {
+  index: number;
+  kind: 'go' | 'return';
+  /** 去程对应输入 stops 的下标（0 起）；返航段为 null */
+  targetIndex: number | null;
+  from: { lon: number; lat: number; x: number; y: number };
+  to: { lon: number; lat: number; x: number; y: number };
+  distance: number;
+  estimatedTime: number;
+  waypointCount: number;
+  obstacleCount: number;
+  algorithm: string;
+  waypoints: PlanWaypoint[];
+}
+
+/** POST /api/v1/airspace/plan-route 的返回：一架机依次飞多个点（+ 可选返航） */
+export interface PlanRouteResult {
+  modelId: string;
+  uavId: string;
+  taskId: string;
+  algorithm: string;
+  flightAltitude: number | null;
+  returnToStart: boolean;
+  totalDistance: number;
+  estimatedTime: number;
+  waypointCount: number;
+  stops: Array<{ index: number; lon: number; lat: number; x: number; y: number }>;
+  legs: PlanRouteLeg[];
+  waypoints: PlanWaypoint[];
+}
+
 export interface Uav {
   id: string;
   position: { x: number; y: number; z: number };
@@ -130,6 +162,14 @@ export interface ParseResult {
   unsupported: boolean;
   unsupportedReason: string | null;
   warnings: string[];
+  /** 句子里提到的机数（"一架"→1）；没说为 null */
+  uavCount?: number | null;
+  /** 一架机依次飞完所有点（单机多点巡回），不要丢给分配器分车 */
+  singleCraftTour?: boolean;
+  /** 巡回末尾是否补返航段 */
+  returnHome?: boolean;
+  /** LLM 没吐结果、降级成规则解析 */
+  degraded?: boolean;
   allocation?: AllocationResult;
 }
 

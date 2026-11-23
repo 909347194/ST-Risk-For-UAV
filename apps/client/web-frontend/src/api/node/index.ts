@@ -10,6 +10,7 @@ import type {
   ClearanceResult,
   ParseResult,
   PlanResult,
+  PlanRouteResult,
 } from '../types';
 
 const http = createHttpClient('/api/v1', 60000);
@@ -20,6 +21,23 @@ export interface PlanParams {
   taskId: string;
   start: { lon: number; lat: number; alt: number };
   goal: { lon: number; lat: number; alt: number };
+  flightAltitude?: number;
+  gridResolution?: number;
+  searchMargin?: number;
+  radiusScale?: number;
+  algorithm?: 'astar' | 'rrt';
+  speed?: number;
+}
+
+export interface PlanRouteParams {
+  modelId: string;
+  uavId: string;
+  taskId: string;
+  start: { lon: number; lat: number; alt: number };
+  /** 依次经过的停靠点 */
+  stops: Array<{ lon: number; lat: number; alt: number }>;
+  /** true = 飞完最后一个点回起点（返航段） */
+  returnToStart?: boolean;
   flightAltitude?: number;
   gridResolution?: number;
   searchMargin?: number;
@@ -49,6 +67,11 @@ export const nodeApi = {
 
   plan(params: PlanParams) {
     return http.post<PlanResult>('/airspace/plan', params).then((r) => r.data);
+  },
+
+  /** 一架机依次飞多个点（可选返航）—— 单机巡回的唯一正确入口 */
+  planRoute(params: PlanRouteParams) {
+    return http.post<PlanRouteResult>('/airspace/plan-route', params).then((r) => r.data);
   },
 
   parseInstruction(instruction: string, options: { execute?: boolean; algorithm?: string } = {}) {

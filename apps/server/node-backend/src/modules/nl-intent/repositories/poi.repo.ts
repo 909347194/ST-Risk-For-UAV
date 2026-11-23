@@ -133,6 +133,54 @@ export class PoiRepo {
     return out;
   }
 
+  /**
+   * 从一句话里按「库中地名最长匹配」抠出地名，按出现顺序返回。
+   *
+   * 用途：LLM 挂掉时的规则兜底 —— 没有模型也要能把「巡航大昭寺、八廓街」里的
+   * 三个地名按顺序识别出来，而不是整句话直接报错。
+   */
+  async matchInText(text: string, limit = 12): Promise<string[]> {
+    const normed = normPlace(text);
+    if (normed.length < 2) return [];
+    let rows: Array<{ name_norm: string; name: string }> = [];
+    try {
+      rows = (await pgClient`
+        SELECT name_norm, name FROM pois
+        WHERE length(name_norm) >= 2
+          AND (
+            position(name_norm in ${normed}) > 0
+            -- 用户说「八廓街」、库里叫「八廓街道」时也要能对上：按前 3 字再捞一遍
+            OR position(substr(name_norm, 1, 3) in ${normed}) > 0
+          )
+      `) as unknown as Array<{ name_norm: string; name: string }>;
+    } catch (err) {
+      this.logger.warn(`POI 文本匹配失败: ${(err as Error).message}`);
+      return [];
+    }
+
+    // 同一个位置优先取更长的名字（「八廓街道」优先于「八廓」），再按出现顺序排
+    const scored = rows
+      .map((r) => {
+        const direct = normed.indexOf(r.name_norm);
+        if (direct >= 0) return { ...r, start: direct, span: r.name_norm.length };
+        const head = normed.indexOf(r.name_norm.slice(0, 3));
+        return head >= 0 ? { ...r, start: head, span: 3 } : null;
+      })
+      .filter((r): r is { name_norm: string; name: string; start: number; span: number } => r !== null)
+      .sort((a, b) => a.start - b.start || b.span - a.span);
+
+    const taken: Array<{ start: number; end: number }> = [];
+    const out: string[] = [];
+    for (const r of scored) {
+      const end = r.start + r.span;
+      if (taken.some((t) => r.start < t.end && end > t.start)) continue;
+      taken.push({ start: r.start, end });
+      out.push(corePlace(r.name));
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
   /** 未命中时给候选：按名字前缀找几个相似地名，帮用户改口 */
   async suggest(placeName: string, limit = 5): Promise<string[]> {
     const n = normPlace(corePlace(placeName));

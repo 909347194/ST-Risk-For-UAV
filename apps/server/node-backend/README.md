@@ -453,6 +453,7 @@ import { UAV, UAVStatus, Task, TaskPriority } from '@st-risk/shared-ts';
 | GET | `/airspace/models/:id` | 模型详情 |
 | GET | `/airspace/models/:id/clearance?lon=&lat=` | 单点净空（调库函数 `airspace_clearance_m`） |
 | POST | `/airspace/plan` | 用空域模型规划，返回带经纬度的航点 |
+| POST | `/airspace/plan-route` | 单机多点巡飞：起点 → 依次多个停靠点 →（可选）返航，返回分段 legs |
 
 ### POST /airspace/plan
 
@@ -473,6 +474,35 @@ import { UAV, UAVStatus, Task, TaskPriority } from '@st-risk/shared-ts';
 `flightAltitude` 是高度切片：只有 `height_m >= flightAltitude` 的建筑算障碍，低于它的
 被飞越。返回体里 `obstacleCount` 是建筑栋数、`circleCount` 是障碍圆个数，航点带
 `x/y/z`（局部米制 + 巡航高度）与 `lon/lat`。
+
+### POST /airspace/plan-route
+
+「一架无人机依次飞 A、B、C 再回来」只能走这里 —— 分配器（`/tasks/allocate`）是
+**一机一个任务**，多个点会被 CW/匈牙利拆给多架机。
+
+```json
+{
+  "modelId": "lhasa_osm_v2",
+  "uavId": "uav-lh-01",
+  "taskId": "tour-001",
+  "start":  { "lon": 91.11405, "lat": 29.65720, "alt": 80 },
+  "stops": [
+    { "lon": 91.13175, "lat": 29.65290, "alt": 80 },
+    { "lon": 91.13135, "lat": 29.65169, "alt": 80 },
+    { "lon": 91.11736, "lat": 29.65795, "alt": 80 }
+  ],
+  "returnToStart": true,
+  "flightAltitude": 80,
+  "searchMargin": 150,
+  "algorithm": "astar",
+  "speed": 12
+}
+```
+
+返回 `legs[]`（`kind: "go" | "return"`，每段自带航点 / 距离 / 耗时）、`stops[]`、
+合并后的 `waypoints[]` 与 `totalDistance / estimatedTime / waypointCount`。
+实现上每段都复用 `/airspace/plan` 的同一套障碍圆与算法参数，段与段之间首尾相接；
+与起点重合（< 1 m）的停靠点会被跳过（Python 拒绝零长度航段）。
 
 ### 四个实现细节
 
@@ -550,6 +580,18 @@ cd ../python-fastapi-backend && python scripts/e2e_airspace_plan.py
 `request` 就是 **可直接 POST 给 Python `/api/v1/tasks/allocate` 的报文**（字段名
 snake_case，与 `AllocateRequest` 一一对应）。`allocation` 只在 `execute: true` 时出现。
 
+另有两个给调度用的判定字段：
+
+| 字段 | 含义 |
+|---|---|
+| `uavCount` | 原文里的机数（「一架」→ 1，没说 → null） |
+| `singleCraftTour` | `uavCount === 1` 且识别到 ≥2 个任务点：**一架机依次飞完**，不要调分配器 |
+| `returnHome` | 巡回末尾是否补返航段（原文说「不用回来」时为 false） |
+| `degraded` | LLM 没吐 `emit_plan`、本次用 POI 词典规则兜底解析 |
+
+`singleCraftTour: true` 时前端不调 `/tasks/allocate`（会拆成多架），改调
+`/airspace/plan-route` 并把 `returnToStart` 设成 `returnHome`。
+
 ### 算法推导
 
 LLM 只判断「是不是一架飞多点、机型是否异构」，算法由 service 决定：
@@ -595,6 +637,9 @@ LLM 只判断「是不是一架飞多点、机型是否异构」，算法由 ser
 ### 会告警但不阻断的情况
 
 - 指令说「2 架」但库里 idle 只有 1 架 → 按实际机数分配并告警
+- 指令说「一架」却有多个任务点 → 标记 `singleCraftTour`，不再按 10 架分车
+- LLM 两次都没吐 `emit_plan`（deepseek-flash 偶发空回复）→ 用 `pois` 词典按出现顺序
+  抠地名 + 关键词判机数/返航，返回 `degraded: true` 并告警，不让整句话直接报错
 - 提到充电但 `charging_stations` 表不存在/为空
 - `time_budget_ms`、`return_mode` 是统筹求解（Python `POST /paths/solve`）的维度，`/tasks/allocate` 不消费 → 明说已忽略
 - 识别到 0 个任务（闲聊）→ 空报文 + 告警，而不是假装成功

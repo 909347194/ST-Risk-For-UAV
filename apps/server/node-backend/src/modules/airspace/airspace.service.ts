@@ -6,9 +6,17 @@
 import { BadGatewayException, Injectable, NotFoundException } from '@nestjs/common';
 import { PythonBackendClient } from '@/clients';
 import { AirspaceRepository } from './repositories/airspace.repo';
-import type { AirspacePlanInput } from './dto/airspace-plan.dto';
+import type { AirspacePlanInput, AirspacePlanRouteInput } from './dto/airspace-plan.dto';
 
 const CIRCLE_LIMIT = 40000;
+
+/** 两点水平距离（米），用等距圆柱近似 —— 只用来判「是不是同一个点」，1 m 级足够 */
+function distanceM(a: { lon: number; lat: number }, b: { lon: number; lat: number }): number {
+  const rad = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * rad;
+  const dLon = (b.lon - a.lon) * rad * Math.cos(((a.lat + b.lat) / 2) * rad);
+  return Math.hypot(dLat, dLon) * 6371000;
+}
 
 interface PyWaypoint {
   position: { x: number; y: number; z: number };
@@ -24,6 +32,47 @@ interface PyPlanResponse {
     estimated_time: number;
   };
   algorithm_used: string;
+}
+
+export interface PlanOut {
+  modelId: string;
+  algorithm: string;
+  flightAltitude: number | null;
+  obstacleCount: number;
+  circleCount: number;
+  boundsLocal: { x_min: number; x_max: number; y_min: number; y_max: number };
+  start: { x: number; y: number; lon: number; lat: number };
+  goal: { x: number; y: number; lon: number; lat: number };
+  plan: {
+    uavId: string;
+    taskId: string;
+    totalDistance: number;
+    estimatedTime: number;
+    waypointCount: number;
+    waypoints: Array<{
+      x: number;
+      y: number;
+      z: number;
+      lon: number | null;
+      lat: number | null;
+      arrivalTime: number;
+    }>;
+  };
+}
+
+export interface RouteLegOut {
+  index: number;
+  kind: 'go' | 'return';
+  /** 去程时对应的停靠点序号（0 起），返航段为 null */
+  targetIndex: number | null;
+  from: { lon: number; lat: number; x: number; y: number };
+  to: { lon: number; lat: number; x: number; y: number };
+  distance: number;
+  estimatedTime: number;
+  waypointCount: number;
+  obstacleCount: number;
+  algorithm: string;
+  waypoints: PlanOut['plan']['waypoints'];
 }
 
 @Injectable()
@@ -62,7 +111,7 @@ export class AirspaceService {
   }
 
   /** 从库里取障碍物 → 交 Python 规划 → 航点回经纬度 */
-  async plan(input: AirspacePlanInput) {
+  async plan(input: AirspacePlanInput): Promise<PlanOut> {
     const model = await this.repo.getModel(input.modelId);
     if (!model) throw new NotFoundException(`空域模型不存在: ${input.modelId}`);
 
@@ -147,6 +196,98 @@ export class AirspaceService {
           arrivalTime: w.arrival_time,
         })),
       },
+    };
+  }
+
+  /**
+   * 多点航线（单机巡飞）：start → stops[0] → … → stops[n-1] →（可选）start。
+   *
+   * 每个航段单独调 Python 规划（同一套障碍圆 / 同一套算法参数），再按顺序拼成
+   * 一条完整航线。分配器只算「机 → 点」的一段，返航段和中间停靠只能在这里补，
+   * 否则前端永远画不出「一架机依次过三个点再回来」。
+   */
+  async planRoute(input: AirspacePlanRouteInput) {
+    const alt = input.flightAltitude ?? 80;
+    const start = { ...input.start, alt: input.start.alt || alt };
+    const rawStops = input.stops.map((s, i) => ({ ...s, alt: s.alt || alt, sourceIndex: i }));
+
+    // 与上一点重合（<1 m）的停靠点跳过：Python 拒绝零长度航段，
+    // 而「机正好停在该点上再巡航该点」这种输入是常见的。
+    const stops: Array<typeof rawStops[number]> = [];
+    for (const stop of rawStops) {
+      if (distanceM(stop, start) < 1) continue;
+      const prev = stops[stops.length - 1];
+      if (prev && distanceM(prev, stop) < 1) continue;
+      stops.push(stop);
+    }
+    if (stops.length === 0) {
+      throw new BadGatewayException('所有停靠点都与起点重合，没有可规划的航段');
+    }
+
+    const legs: RouteLegOut[] = [];
+    let cursor = start;
+    for (const stop of stops) {
+      const leg = await this.plan({ ...input, start: cursor, goal: stop });
+      legs.push(this.toLeg(legs.length, 'go', stop.sourceIndex, cursor, stop, leg));
+      cursor = stop;
+    }
+    if (input.returnToStart && distanceM(cursor, start) >= 1) {
+      const leg = await this.plan({ ...input, start: cursor, goal: start });
+      legs.push(this.toLeg(legs.length, 'return', null, cursor, start, leg));
+    }
+
+    // 相邻两段首尾是同一个点，拼总航点表时去掉重复，免得航点数虚高
+    const waypoints: RouteLegOut['waypoints'] = [];
+    for (const leg of legs) {
+      for (const w of leg.waypoints) {
+        const last = waypoints[waypoints.length - 1];
+        if (last && Math.abs(last.x - w.x) < 1e-6 && Math.abs(last.y - w.y) < 1e-6) continue;
+        waypoints.push(w);
+      }
+    }
+
+    return {
+      modelId: input.modelId,
+      uavId: input.uavId,
+      taskId: input.taskId,
+      algorithm: legs[0]?.algorithm ?? input.algorithm,
+      flightAltitude: input.flightAltitude ?? null,
+      returnToStart: input.returnToStart && legs.some((l) => l.kind === 'return'),
+      totalDistance: legs.reduce((sum, l) => sum + l.distance, 0),
+      estimatedTime: legs.reduce((sum, l) => sum + l.estimatedTime, 0),
+      waypointCount: waypoints.length,
+      stops: stops.map((s) => ({
+        index: s.sourceIndex + 1,
+        lon: s.lon,
+        lat: s.lat,
+        x: legs.find((l) => l.kind === 'go' && l.targetIndex === s.sourceIndex)?.to.x ?? 0,
+        y: legs.find((l) => l.kind === 'go' && l.targetIndex === s.sourceIndex)?.to.y ?? 0,
+      })),
+      legs,
+      waypoints,
+    };
+  }
+
+  private toLeg(
+    index: number,
+    kind: 'go' | 'return',
+    targetIndex: number | null,
+    from: { lon: number; lat: number },
+    to: { lon: number; lat: number },
+    leg: PlanOut,
+  ): RouteLegOut {
+    return {
+      index,
+      kind,
+      targetIndex,
+      from: { lon: from.lon, lat: from.lat, x: leg.start.x, y: leg.start.y },
+      to: { lon: to.lon, lat: to.lat, x: leg.goal.x, y: leg.goal.y },
+      distance: leg.plan.totalDistance,
+      estimatedTime: leg.plan.estimatedTime,
+      waypointCount: leg.plan.waypointCount,
+      obstacleCount: leg.obstacleCount,
+      algorithm: leg.algorithm,
+      waypoints: leg.plan.waypoints,
     };
   }
 

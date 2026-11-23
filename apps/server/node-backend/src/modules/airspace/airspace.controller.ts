@@ -3,7 +3,7 @@
 import { BadRequestException, Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
 import { ZodValidationPipe } from '@/shared';
 import { AirspaceService } from './airspace.service';
-import { AirspacePlanDto, type AirspacePlanInput } from './dto/airspace-plan.dto';
+import { AirspacePlanDto, AirspacePlanRouteDto, type AirspacePlanInput, type AirspacePlanRouteInput } from './dto/airspace-plan.dto';
 
 @Controller('airspace')
 export class AirspaceController {
@@ -36,5 +36,11 @@ export class AirspaceController {
   @Post('plan')
   plan(@Body(new ZodValidationPipe(AirspacePlanDto)) body: AirspacePlanInput) {
     return this.airspaceService.plan(body);
+  }
+
+  /** 单机多点巡飞：起点 → 依次多个停靠点 →（可选）返航 */
+  @Post('plan-route')
+  planRoute(@Body(new ZodValidationPipe(AirspacePlanRouteDto)) body: AirspacePlanRouteInput) {
+    return this.airspaceService.planRoute(body);
   }
 }

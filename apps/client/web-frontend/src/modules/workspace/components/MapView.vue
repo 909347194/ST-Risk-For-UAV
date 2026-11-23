@@ -28,6 +28,7 @@
     <div class="map-legend">
       <span><i class="dot start"></i>起点</span>
       <span><i class="dot goal"></i>终点</span>
+      <span><i class="dot return"></i>返航</span>
       <span><i class="dot uav"></i>无人机</span>
       <span class="credit">© OpenStreetMap</span>
     </div>
@@ -39,7 +40,7 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import * as Cesium from 'cesium';
 import 'cesium/Build/Cesium/Widgets/widgets.css';
 import { useFleetStore } from '../stores/fleet';
-import { useMissionStore } from '../stores/mission';
+import { useMissionStore, type MissionRoute } from '../stores/mission';
 import { localToLonLat } from '../lib/geo';
 import { STATUS_TEXT } from '../lib/format';
 
@@ -68,6 +69,10 @@ const START_COLOR = Cesium.Color.fromCssColorString('#16a34a');
 const GOAL_COLOR = Cesium.Color.fromCssColorString('#ef4444');
 const ROUTE_COLOR = Cesium.Color.fromCssColorString('#0369a1');
 const REGION_COLOR = Cesium.Color.fromCssColorString('#2563eb');
+/** 返航段用紫色虚线，和去程明确区分 */
+const RETURN_COLOR = Cesium.Color.fromCssColorString('#7c3aed');
+const STOP_COLOR = Cesium.Color.fromCssColorString('#f59e0b');
+const STOP_TEXT_COLOR = Cesium.Color.fromCssColorString('#92400e');
 
 function setMode(next: '3d' | '2d') {
   if (!viewer || mode.value === next) return;
@@ -354,6 +359,14 @@ function drawRoute() {
   const source = routeSource;
   if (!source) return;
   source.entities.removeAll();
+
+  // 单机巡回：一条任务一条完整航线（去程各段 + 返航段）
+  const route = mission.activeRoute;
+  if (route) {
+    drawMissionRoute(source, route);
+    return;
+  }
+
   const plan = mission.plan;
   if (!plan) return;
 
@@ -419,6 +432,78 @@ function drawRoute() {
       },
     });
   }
+}
+
+/** 单机巡回航线：去程深蓝实线，返航紫色虚线，停靠点按顺序编号 */
+function drawMissionRoute(source: Cesium.CustomDataSource, route: MissionRoute) {
+  const alt = route.altitude;
+  for (const leg of route.legs) {
+    const points = leg.waypoints.map((w) => cartesian(w.lon, w.lat, w.z || alt));
+    if (points.length < 2) continue;
+
+    if (leg.kind === 'return') {
+      source.entities.add({
+        polyline: {
+          positions: points,
+          width: 6,
+          arcType: Cesium.ArcType.NONE,
+          material: Cesium.Color.WHITE.withAlpha(0.8),
+        },
+      });
+      source.entities.add({
+        polyline: {
+          positions: points,
+          width: 3.2,
+          arcType: Cesium.ArcType.NONE,
+          material: new Cesium.PolylineDashMaterialProperty({
+            color: RETURN_COLOR,
+            dashLength: 16,
+          }),
+        },
+      });
+      const mid = points[Math.floor(points.length / 2)];
+      source.entities.add({ position: mid, label: labelOpts('返航', RETURN_COLOR) });
+      continue;
+    }
+
+    source.entities.add({
+      polyline: {
+        positions: points,
+        width: 8.5,
+        arcType: Cesium.ArcType.NONE,
+        material: Cesium.Color.WHITE.withAlpha(0.85),
+      },
+    });
+    source.entities.add({
+      polyline: {
+        positions: points,
+        width: 4.2,
+        arcType: Cesium.ArcType.NONE,
+        material: ROUTE_COLOR,
+      },
+    });
+  }
+
+  // 起飞点（返航终点也是这里）
+  source.entities.add({
+    position: cartesian(route.legs[0]?.from.lon ?? route.stops[0].lon, route.legs[0]?.from.lat ?? route.stops[0].lat, alt),
+    point: { pixelSize: 11, color: START_COLOR, outlineColor: Cesium.Color.WHITE, outlineWidth: 2 },
+    label: labelOpts(route.returnHome ? '起飞 / 返航点' : '起飞点', START_COLOR),
+  });
+
+  // 依次经过的停靠点
+  route.stops.forEach((stop, index) => {
+    source.entities.add({
+      position: cartesian(stop.lon, stop.lat, alt),
+      point: {
+        pixelSize: 13,
+        color: STOP_COLOR,
+        outlineColor: Cesium.Color.WHITE,
+        outlineWidth: 2.5,
+      },
+      label: labelOpts(`${index + 1} ${stop.name}`, STOP_TEXT_COLOR),
+    });
+  });
 }
 
 function labelOpts(text: string, color: Cesium.Color) {
@@ -739,6 +824,9 @@ defineExpose({ setMode });
 }
 .dot.uav {
   background: #2563eb;
+}
+.dot.return {
+  background: #7c3aed;
 }
 .credit {
   color: #94a3b8;

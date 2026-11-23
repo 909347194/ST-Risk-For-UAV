@@ -55,7 +55,8 @@
             <span class="mono ellipsis">{{ task.assignee ?? task.uavId }}</span>
             <span v-if="task.status === 'pending'" class="task-state">规划中</span>
             <span v-else-if="task.status === 'failed'" class="task-state fail">失败</span>
-            <span v-else-if="task.plan" class="task-state mono">{{ fmtDistance(task.plan.plan.totalDistance) }}</span>
+            <span v-else-if="task.route || task.plan" class="task-state mono">{{ fmtDistance(taskDistance(task)) }}</span>
+            <span v-if="task.route?.returnHome" class="task-state">返航</span>
           </div>
         </button>
       </div>
@@ -117,6 +118,14 @@ async function openSpace(id: string) {
 }
 
 const CN_NUM = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
+
+/** 任务卡上显示的距离：单机巡回看整条航线，单段看 plan */
+function taskDistance(task: {
+  route?: { totalDistance: number } | null;
+  plan?: { plan: { totalDistance: number } } | null;
+}): number {
+  return task.route?.totalDistance ?? task.plan?.plan.totalDistance ?? 0;
+}
 
 function cnNum(index: number): string {
   return CN_NUM[index] ?? String(index + 1);

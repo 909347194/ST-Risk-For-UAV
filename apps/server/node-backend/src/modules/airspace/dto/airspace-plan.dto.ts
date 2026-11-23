@@ -26,3 +26,22 @@ export const AirspacePlanDto = z.object({
 });
 
 export type AirspacePlanInput = z.infer<typeof AirspacePlanDto>;
+
+/** 多点航线：起点 → stops 依次经过 → 可选返航回起点（单机巡飞） */
+export const AirspacePlanRouteDto = z.object({
+  modelId: z.string().min(1).default('lhasa_osm_v2'),
+  uavId: z.string().min(1).default('uav-01'),
+  taskId: z.string().min(1).default('task-01'),
+  start: GeoPoint,
+  stops: z.array(GeoPoint).min(1).max(12),
+  /** true = 飞完最后一个点再飞回 start（返航段），false = 停在最后一点 */
+  returnToStart: z.boolean().default(true),
+  flightAltitude: z.number().positive().max(500).optional(),
+  gridResolution: z.number().positive().max(50).default(3),
+  searchMargin: z.number().positive().max(5000).default(150),
+  radiusScale: z.number().positive().max(3).default(1.2),
+  algorithm: z.enum(['astar', 'rrt']).default('astar'),
+  speed: z.number().positive().max(100).default(10),
+});
+
+export type AirspacePlanRouteInput = z.infer<typeof AirspacePlanRouteDto>;

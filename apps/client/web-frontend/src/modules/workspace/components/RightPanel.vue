@@ -36,26 +36,32 @@
         <div class="action-detail">{{ mission.lastAction.detail }}</div>
       </div>
 
-      <div v-if="mission.plan" class="metrics">
+      <div v-if="mission.routeStats" class="metrics">
         <div class="metric">
           <span>航程</span>
-          <b>{{ fmtDistance(mission.plan.plan.totalDistance) }}</b>
+          <b>{{ fmtDistance(mission.routeStats.distance) }}</b>
         </div>
         <div class="metric">
           <span>预计</span>
-          <b>{{ fmtDuration(mission.plan.plan.estimatedTime) }}</b>
+          <b>{{ fmtDuration(mission.routeStats.duration) }}</b>
         </div>
         <div class="metric">
           <span>航点</span>
-          <b>{{ mission.plan.plan.waypointCount }}</b>
+          <b>{{ mission.routeStats.waypoints }}</b>
         </div>
         <div class="metric">
           <span>高度</span>
-          <b>{{ mission.plan.flightAltitude ?? '—' }} m</b>
+          <b>{{ mission.routeStats.alt || '—' }} m</b>
         </div>
       </div>
 
-      <div v-if="mission.allocation" class="alloc-line">
+      <div v-if="mission.activeRoute" class="alloc-line">
+        <span class="tag ok">{{ mission.activeRoute.algorithm }}</span>
+        1 架 · {{ mission.routeStats?.stops ?? 0 }} 个停靠点
+        <span v-if="mission.activeRoute.returnHome" class="tag warn">含返航</span>
+      </div>
+
+      <div v-else-if="mission.allocation" class="alloc-line">
         <span class="tag ok">{{ mission.allocation.algorithm_used }}</span>
         已分配 {{ mission.allocation.allocations.length }} 条
         <span v-if="mission.allocation.unassigned_tasks.length" class="tag danger">

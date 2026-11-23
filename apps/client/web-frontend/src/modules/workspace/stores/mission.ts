@@ -8,7 +8,9 @@ import type {
   AllocationResult,
   ClearanceResult,
   ParseResult,
+  ParsedTask,
   PlanResult,
+  PlanRouteResult,
   Uav,
 } from '@/api/types';
 import { useFleetStore } from './fleet';
@@ -28,6 +30,37 @@ export interface TaskPoint {
 
 export type MissionTaskKind = 'route' | 'allocation';
 
+export interface RoutePoint {
+  lon: number;
+  lat: number;
+  z: number;
+}
+
+/** 一条航线里的一段：去某个停靠点，或返航 */
+export interface MissionLeg {
+  kind: 'go' | 'return';
+  from: { lon: number; lat: number };
+  to: { lon: number; lat: number };
+  distance: number;
+  duration: number;
+  waypoints: RoutePoint[];
+}
+
+/** 单机多点巡回的完整航线（去程各段 + 可选返航段） */
+export interface MissionRoute {
+  /** 依次经过的停靠点（带名字，地图上编号显示） */
+  stops: Array<{ name: string; lon: number; lat: number }>;
+  legs: MissionLeg[];
+  /** 全部航点（画整条线用） */
+  waypoints: RoutePoint[];
+  totalDistance: number;
+  estimatedTime: number;
+  waypointCount: number;
+  altitude: number;
+  returnHome: boolean;
+  algorithm: string;
+}
+
 /** 一个「任务」= 一句话识别出来的作业，带自己的航线；点它只显示它的航线 */
 export interface MissionTask {
   id: string;
@@ -41,8 +74,10 @@ export interface MissionTask {
   alt: number;
   uavId: string;
   algorithm: 'astar' | 'rrt';
-  /** 该任务的航线；未规划过为 null，点选时按需补算 */
+  /** 单段航线；单机巡回时为 null，看 route */
   plan: PlanResult | null;
+  /** 单机多点巡回的整条航线 */
+  route?: MissionRoute | null;
   assignee: string | null;
   status: 'ready' | 'pending' | 'failed';
 }
@@ -90,6 +125,37 @@ export const useMissionStore = defineStore('workspace-mission', () => {
 
   const canPlan = computed(() => Boolean(draft.start.lon && draft.goal.lon));
 
+  /** 当前任务如果是单机巡回，返回整条航线（去程各段 + 返航段） */
+  const activeRoute = computed<MissionRoute | null>(() => {
+    const task = tasks.value.find((t) => t.id === activeTaskId.value);
+    return task?.route ?? null;
+  });
+
+  /** 右侧「航程 / 预计 / 航点 / 高度」统一口径：巡回看整条航线，单段看 plan */
+  const routeStats = computed(() => {
+    const route = activeRoute.value;
+    if (route) {
+      return {
+        distance: route.totalDistance,
+        duration: route.estimatedTime,
+        waypoints: route.waypointCount,
+        alt: route.altitude,
+        stops: route.stops.length,
+        returnHome: route.returnHome,
+      };
+    }
+    const p = plan.value;
+    if (!p) return null;
+    return {
+      distance: p.plan.totalDistance,
+      duration: p.plan.estimatedTime,
+      waypoints: p.plan.waypointCount,
+      alt: p.flightAltitude ?? 0,
+      stops: 1,
+      returnHome: false,
+    };
+  });
+
   function setLastAction(title: string, status: 'ok' | 'fail', detail: string) {
     lastAction.value = { title, status, detail, ts: new Date().toISOString() };
   }
@@ -120,16 +186,28 @@ export const useMissionStore = defineStore('workspace-mission', () => {
   }
 
   /** 把 NL 解析出的任务压成一句短标题：优先用地名，去掉「起飞/抵达/任务」这类后缀 */
+  function cleanNames(parsedTasks: Array<{ name: string; place?: string | null }>): string[] {
+    return parsedTasks
+      .map((item) =>
+        String(item.place || item.name || '')
+          .replace(/(起飞点|到达点|目的地|作业点|任务|起飞|抵达|到达|出发|降落|返航)$/g, '')
+          .replace(/\s+/g, ' ')
+          .trim(),
+      )
+      .filter(Boolean);
+  }
+
   function summarize(parsedTasks: Array<{ name: string; place?: string | null }>, text: string): string {
-    const clean = (item: { name: string; place?: string | null }) =>
-      String(item.place || item.name || '')
-        .replace(/(起飞点|到达点|目的地|作业点|任务|起飞|抵达|到达|出发|降落|返航)$/g, '')
-        .replace(/\s+/g, ' ')
-        .trim();
-    const names = parsedTasks.map(clean).filter(Boolean);
+    const names = cleanNames(parsedTasks);
     if (names.length >= 2) return `${names[0]} → ${names[names.length - 1]}`;
     if (names.length === 1) return names[0];
     return text.replace(/\s+/g, ' ').slice(0, 14);
+  }
+
+  /** 巡回任务的标题要把每个点都写出来，否则中间的点看不见 */
+  function summarizeTour(parsedTasks: Array<{ name: string; place?: string | null }>, text: string): string {
+    const names = cleanNames(parsedTasks);
+    return names.length > 0 ? names.join(' → ') : text.replace(/\s+/g, ' ').slice(0, 14);
   }
 
   function addTask(input: Omit<MissionTask, 'id' | 'createdAt'>): MissionTask {
@@ -167,9 +245,19 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     focus.value = {
       lon: (task.start.lon + task.goal.lon) / 2,
       lat: (task.start.lat + task.goal.lat) / 2,
-      alt: Math.max(1200, task.plan ? task.plan.plan.totalDistance * 1.4 : 2200),
+      alt: Math.max(1200, task.route ? task.route.totalDistance * 0.9 : task.plan ? task.plan.plan.totalDistance * 1.4 : 2200),
       ts: Date.now(),
     };
+
+    // 单机巡回：整条航线（含返航）已经算好，直接展示，不再补算单段
+    if (task.route) {
+      plan.value = null;
+      routeVersion.value += 1;
+      const summary = `${task.title} · ${fmtDistance(task.route.totalDistance)} · ${task.route.waypointCount} 航点${task.route.returnHome ? ' · 含返航' : ''}`;
+      setLastAction('航线规划', 'ok', summary);
+      await persist();
+      return;
+    }
 
     if (task.plan) {
       // 卡片跟着当前显示的航线走，并把选择结果写回工程，重载后仍停在这一条
@@ -470,34 +558,37 @@ export const useMissionStore = defineStore('workspace-mission', () => {
 
     chatBusy.value = true;
     const wantsAllocation = /(分配|派|调度|几架|架次|运力)/.test(content) && !/(航线|规划|航迹)/.test(content);
+    let flow: 'tour' | 'allocate' | 'plan' = wantsAllocation ? 'allocate' : 'plan';
+    const flowLabel = () => (flow === 'plan' ? '航线规划' : flow === 'tour' ? '单机巡回' : '任务分配');
     try {
-      if (wantsAllocation) {
-        await allocationFlow(content);
+      // 先解析一次：两条流都要用它，单机巡回也要靠它判定
+      busy.value = 'parse';
+      const parsed = await nodeApi.parseInstruction(content);
+      parseResult.value = parsed;
+      busy.value = '';
+
+      if (parsed.singleCraftTour) {
+        flow = 'tour';
+        await tourFlow(content, parsed);
+      } else if (wantsAllocation) {
+        await allocationFlow(content, parsed);
       } else {
-        await planFlow(content);
+        await planFlow(content, parsed);
       }
     } catch (err) {
       const message = errorText(err);
       session.pushMessage('assistant', message, 'error');
-      setLastAction(wantsAllocation ? '任务分配' : '航线规划', 'fail', message);
-      void session.log({
-        action: wantsAllocation ? '任务分配' : '航线规划',
-        status: 'fail',
-        detail: message,
-      });
+      setLastAction(flowLabel(), 'fail', message);
+      void session.log({ action: flowLabel(), status: 'fail', detail: message });
     } finally {
       chatBusy.value = false;
       busy.value = '';
     }
   }
 
-  async function planFlow(text: string) {
+  async function planFlow(text: string, parsed: ParseResult) {
     const session = useSessionStore();
     const fleet = useFleetStore();
-    busy.value = 'parse';
-    const parsed = await nodeApi.parseInstruction(text);
-    parseResult.value = parsed;
-    busy.value = '';
 
     const usable = parsed.tasks.filter((t) => t.poi && !t.coordinateMissing);
     if (usable.length === 0) {
@@ -550,13 +641,167 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     );
   }
 
-  async function allocationFlow(text: string) {
+  /** 后端多点航线的返回 → store 里画的整条航线 */
+  function toMissionRoute(
+    result: PlanRouteResult,
+    stops: Array<{ name: string; lon: number; lat: number }>,
+  ): MissionRoute {
+    const cleanWaypoints = (list: PlanRouteResult['waypoints']): RoutePoint[] =>
+      list
+        .filter((w) => w.lon !== null && w.lat !== null)
+        .map((w) => ({ lon: w.lon as number, lat: w.lat as number, z: w.z }));
+
+    return {
+      stops: result.stops.map((s) => ({
+        name: stops[s.index - 1]?.name ?? `停靠点 ${s.index}`,
+        lon: s.lon,
+        lat: s.lat,
+      })),
+      legs: result.legs.map((l) => ({
+        kind: l.kind,
+        from: { lon: l.from.lon, lat: l.from.lat },
+        to: { lon: l.to.lon, lat: l.to.lat },
+        distance: l.distance,
+        duration: l.estimatedTime,
+        waypoints: cleanWaypoints(l.waypoints),
+      })),
+      waypoints: cleanWaypoints(result.waypoints),
+      totalDistance: result.totalDistance,
+      estimatedTime: result.estimatedTime,
+      waypointCount: result.waypointCount,
+      altitude: result.flightAltitude ?? 0,
+      returnHome: result.returnToStart,
+      algorithm: result.algorithm,
+    };
+  }
+
+  /** 单机巡回选机：按「起飞点 → 各点 →（返航）」总耗时最小的在队机 */
+  function pickTourUav(stops: Array<{ x: number; y: number }>, returnHome: boolean): Uav {
+    const fleet = useFleetStore();
+    const pool = fleet.uavs.filter((u) => u.status !== 'offline' && u.status !== 'maintenance');
+    const candidates = pool.length > 0 ? pool : fleet.uavs;
+    if (candidates.length === 0) throw new Error('机队里没有可用无人机');
+
+    const cost = (uav: Uav) => {
+      let total = 0;
+      let prev = { x: uav.position.x, y: uav.position.y };
+      for (const stop of stops) {
+        total += Math.hypot(stop.x - prev.x, stop.y - prev.y);
+        prev = { x: stop.x, y: stop.y };
+      }
+      if (returnHome) total += Math.hypot(prev.x - uav.position.x, prev.y - uav.position.y);
+      return total / Math.max(1, uav.speed || draft.speed);
+    };
+
+    return candidates.reduce((best, uav) => (cost(uav) < cost(best) ? uav : best), candidates[0]);
+  }
+
+  /**
+   * 单机多点巡回：一句话说「一架机巡航 A、B、C」时的正确语义 ——
+   * 同一架机按顺序飞完所有点，末尾按需返航，全程一条航线。
+   * 不能交给分配器：CW/匈牙利会把三个点拆给多架机（用户看到的「两台无人机」）。
+   */
+  async function tourFlow(text: string, parsed: ParseResult) {
     const session = useSessionStore();
     const fleet = useFleetStore();
-    busy.value = 'parse';
-    const parsed = await nodeApi.parseInstruction(text);
-    parseResult.value = parsed;
-    busy.value = '';
+    const usable = parsed.tasks.filter((t) => t.poi && !t.coordinateMissing);
+    if (usable.length < 2) throw new Error('单机巡回至少需要两个真实地名，试试「派一架无人机巡航大昭寺、八廓街」。');
+    if (!fleet.model) throw new Error('空域模型未加载');
+
+    const alt = Math.max(5, Math.min(300, altitudeFromText(text) ?? draft.flightAltitude));
+    const returnHome = parsed.returnHome !== false;
+    const stops = usable.map((t) => ({
+      name: String(t.poi!.name).split(/\s+/)[0] || t.name,
+      lon: t.poi!.lon,
+      lat: t.poi!.lat,
+      x: t.position.x,
+      y: t.position.y,
+    }));
+
+    const assignee = pickTourUav(stops, returnHome);
+    const start = uavLonLat(assignee.id) ?? preferredStartLonLat() ?? { ...DEFAULT_START };
+
+    busy.value = 'plan';
+    try {
+      const result = await nodeApi.planRoute({
+        modelId: fleet.modelId,
+        uavId: assignee.id,
+        taskId: `tour-${Date.now().toString(36)}`,
+        start: { ...start, alt },
+        stops: stops.map((s) => ({ lon: s.lon, lat: s.lat, alt })),
+        returnToStart: returnHome,
+        flightAltitude: alt,
+        searchMargin: draft.searchMargin,
+        algorithm: draft.algorithm,
+        speed: assignee.speed || draft.speed,
+      });
+
+      const route = toMissionRoute(result, stops);
+      const task = addTask({
+        title: summarizeTour(usable, text),
+        kind: 'route',
+        instruction: text,
+        start: { ...start },
+        goal: { lon: stops[stops.length - 1].lon, lat: stops[stops.length - 1].lat },
+        alt,
+        uavId: assignee.id,
+        algorithm: draft.algorithm,
+        plan: null,
+        route,
+        assignee: assignee.id,
+        status: 'ready',
+      });
+
+      // 巡航航线自带停靠点标注，清掉上一轮的分配点；分配结果也清掉，免得「已分配 3 条」误导
+      taskPoints.value = [];
+      allocation.value = null;
+      plan.value = null;
+      activeTaskId.value = task.id;
+      routeVersion.value += 1;
+      draft.start = { ...start };
+      draft.goal = { ...task.goal };
+      draft.flightAltitude = alt;
+
+      const lons = stops.map((s) => s.lon);
+      const lats = stops.map((s) => s.lat);
+      focus.value = {
+        lon: (Math.min(...lons) + Math.max(...lons)) / 2,
+        lat: (Math.min(...lats) + Math.max(...lats)) / 2,
+        alt: Math.max(1400, route.totalDistance * 0.8),
+        ts: Date.now(),
+      };
+
+      const chain = `${stops.map((s, i) => `${i + 1}.${s.name}`).join(' → ')}${route.returnHome ? ' → 返航' : ''}`;
+      const detail = `${route.waypointCount} 航点 · ${route.legs.length} 段${route.returnHome ? '（含返航）' : ''}`;
+      setLastAction('航线规划', 'ok', `${task.title} · ${fmtDistance(route.totalDistance)} · ${detail}`);
+      await session.log({ action: '航线规划', status: 'ok', detail: `${task.title} ${detail}` });
+      await persist();
+
+      const warnings = parsed.warnings.length > 0 ? `\n提示：${parsed.warnings.join('；')}` : '';
+      session.pushMessage(
+        'assistant',
+        `【${task.title}】由 1 架 ${assignee.id} 依次飞：${chain}。\n总航程 ${fmtDistance(route.totalDistance)}，预计 ${fmtDuration(route.estimatedTime)}，${route.waypointCount} 个航点，巡航 ${alt} m，算法 ${route.algorithm}。${warnings}`,
+        'plan',
+        {
+          distance: route.totalDistance,
+          duration: route.estimatedTime,
+          waypoints: route.waypointCount,
+          algorithm: route.algorithm,
+        },
+      );
+    } catch (err) {
+      const message = errorText(err);
+      setLastAction('航线规划', 'fail', message);
+      await session.log({ action: '航线规划', status: 'fail', detail: message });
+      throw new Error(message);
+    } finally {
+      busy.value = '';
+    }
+  }
+
+  async function allocationFlow(text: string, parsed: ParseResult) {
+    const session = useSessionStore();
+    const fleet = useFleetStore();
 
     const usable = parsed.tasks.filter((t) => t.poi && !t.coordinateMissing);
     if (usable.length === 0) {
@@ -683,6 +928,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     taskPoints,
     tasks,
     activeTaskId,
+    activeRoute,
+    routeStats,
     clearance,
     picking,
     busy,
