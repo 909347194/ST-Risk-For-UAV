@@ -41,6 +41,7 @@ const runOnce = (bin, args, label) => {
 log('首次编译中…');
 runOnce(TSC, ['-p', 'tsconfig.json'], 'tsc');
 runOnce(TSC_ALIAS, ['-p', 'tsconfig.json'], 'tsc-alias');
+log('编译完成，启动中…（这段时间前端打过来会拿到 500，属正常）');
 
 // ── 3. 三路并行 ──────────────────────────────────────────────
 const children = [];

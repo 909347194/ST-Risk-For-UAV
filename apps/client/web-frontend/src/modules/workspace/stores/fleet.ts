@@ -70,8 +70,10 @@ export const useFleetStore = defineStore('workspace-fleet', () => {
     loading.value = true;
     error.value = '';
     try {
-      // 后端冷启动/瞬时超时会让首屏“未加载”，这里自动重试三轮
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      // Node 的 dev 启动器要先编译再 listen（冷启动 10~20s），首屏这会儿打过去
+      // 只会拿到代理的 500。所以多轮重试 + 递增间隔，等后端真正起来。
+      const MAX_ATTEMPTS = 10;
+      for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
         await checkHealth();
         if (nodeOnline.value && !model.value) {
           try {
@@ -87,8 +89,20 @@ export const useFleetStore = defineStore('workspace-fleet', () => {
             error.value = errorText(err);
           }
         }
-        if (model.value && uavs.value.length > 0) break;
-        if (attempt < 2) await new Promise((r) => setTimeout(r, 1500));
+        if (model.value && uavs.value.length > 0) {
+          error.value = '';
+          break;
+        }
+        if (attempt < MAX_ATTEMPTS - 1) {
+          await new Promise((r) => setTimeout(r, Math.min(1000 + attempt * 400, 3000)));
+        }
+      }
+
+      // 重试到底还是没起来：给一句能照着做的提示，别把 axios 的原文丢给用户
+      if (!model.value) {
+        error.value =
+          error.value ||
+          `后端未就绪（已重试 ${MAX_ATTEMPTS} 次）：确认 3000 端口已启动，Node 首次编译需要十几秒`;
       }
     } finally {
       loading.value = false;

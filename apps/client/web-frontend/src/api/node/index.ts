@@ -89,19 +89,30 @@ export const nodeApi = {
 export function errorText(err: unknown): string {
   if (typeof err === 'object' && err !== null) {
     const e = err as {
-      response?: { data?: { message?: unknown; detail?: unknown } };
+      response?: { status?: number; data?: { message?: unknown; detail?: unknown } };
+      code?: string;
       message?: string;
     };
     const data = e.response?.data;
     if (data) {
       const raw = data.message ?? data.detail;
-      if (typeof raw === 'string') return raw;
+      if (typeof raw === 'string' && raw.trim()) return raw;
       if (Array.isArray(raw)) {
         return raw
           .map((item) => (typeof item === 'string' ? item : JSON.stringify(item)))
           .join('；');
       }
     }
+
+    // 代理层拿不到后端时给的是纯文本 500（"Error occurred while trying to proxy"），
+    // axios 只会抛 "Request failed with status code 500"，看不出问题在哪。
+    const status = e.response?.status ?? 0;
+    if (status === 500 || status === 502 || status === 503 || status === 504) {
+      return `后端服务暂不可用（HTTP ${status}）：Node/Python 可能正在编译或重启，等几秒再试`;
+    }
+    if (e.code === 'ECONNABORTED') return '请求超时：后端处理太久，稍后重试或减小规划范围';
+    if (e.code === 'ERR_NETWORK') return '连不上后端：确认 3000 / 8000 端口已启动';
+
     if (e.message) return e.message;
   }
   return '请求失败';
