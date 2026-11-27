@@ -8,6 +8,7 @@ import type {
   AirspaceModel,
   AirspaceModelDetail,
   ClearanceResult,
+  ParseClarifyPayload,
   ParseResult,
   PlanResult,
   PlanRouteResult,
@@ -74,16 +75,44 @@ export const nodeApi = {
     return http.post<PlanRouteResult>('/airspace/plan-route', params).then((r) => r.data);
   },
 
-  parseInstruction(instruction: string, options: { execute?: boolean; algorithm?: string } = {}) {
+  /**
+   * 自然语言 → 场景 + 任务列表。
+   * locations 是用户在「补充任务点」弹框里确认过的坐标，按下标对应任务；
+   * 传了就以它为准（覆盖地名库与模型给的坐标），并带上每个点的高度。
+   */
+  parseInstruction(
+    instruction: string,
+    options: {
+      execute?: boolean;
+      algorithm?: string;
+      locations?: Array<{ x: number; y: number; z?: number; name?: string }>;
+    } = {},
+  ) {
     return http
       .post<ParseResult>('/nl/parse', {
         instruction,
         execute: options.execute ?? false,
         ...(options.algorithm ? { algorithm: options.algorithm } : {}),
+        ...(options.locations && options.locations.length > 0
+          ? { locations: options.locations }
+          : {}),
       })
       .then((r) => r.data);
   },
 };
+
+/** 422「未识别到真实地名」的报文体；不是这种情况返回 null */
+export function parseClarifyPayload(err: unknown): ParseClarifyPayload | null {
+  const e = err as { response?: { status?: number; data?: Partial<ParseClarifyPayload> } };
+  const data = e.response?.data;
+  if (e.response?.status !== 422 || !data || !Array.isArray(data.tasks)) return null;
+  return {
+    message: data.message ?? '未识别到任务位置',
+    unrecognized: data.unrecognized ?? [],
+    suggestions: data.suggestions ?? [],
+    tasks: data.tasks,
+  };
+}
 
 /** 统一提取 NestJS / Python 的错误文案 */
 export function errorText(err: unknown): string {
@@ -93,10 +122,15 @@ export function errorText(err: unknown): string {
       code?: string;
       message?: string;
     };
+    const status = e.response?.status ?? 0;
     const data = e.response?.data;
     if (data) {
       const raw = data.message ?? data.detail;
-      if (typeof raw === 'string' && raw.trim()) return raw;
+      const text = typeof raw === 'string' ? raw.trim() : '';
+      // Node 连不到 Python 时只会回 "fetch failed"，对用户没有意义，走下面的统一提示
+      const upstreamDead =
+        status >= 500 && /fetch failed|ECONNREFUSED|ECONNRESET|socket hang up|aborted/i.test(text);
+      if (text && !upstreamDead) return text;
       if (Array.isArray(raw)) {
         return raw
           .map((item) => (typeof item === 'string' ? item : JSON.stringify(item)))
@@ -106,7 +140,6 @@ export function errorText(err: unknown): string {
 
     // 代理层拿不到后端时给的是纯文本 500（"Error occurred while trying to proxy"），
     // axios 只会抛 "Request failed with status code 500"，看不出问题在哪。
-    const status = e.response?.status ?? 0;
     if (status === 500 || status === 502 || status === 503 || status === 504) {
       return `后端服务暂不可用（HTTP ${status}）：Node/Python 可能正在编译或重启，等几秒再试`;
     }

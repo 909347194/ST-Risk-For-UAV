@@ -31,6 +31,7 @@
       @close="fleetDialogOpen = false"
       @saved="fleet.loadUavs()"
     />
+    <TaskPointDialog />
   </div>
 </template>
 
@@ -41,6 +42,7 @@ import AppTopBar from '../components/AppTopBar.vue';
 import RightPanel from '../components/RightPanel.vue';
 import ToolDrawer from '../components/ToolDrawer.vue';
 import FleetDialog from '../components/FleetDialog.vue';
+import TaskPointDialog from '../components/TaskPointDialog.vue';
 import MapView from '../components/MapView.vue';
 import { useSessionStore } from '../stores/session';
 import { useFleetStore } from '../stores/fleet';

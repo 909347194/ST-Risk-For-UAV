@@ -15,8 +15,8 @@
     </div>
 
     <div v-if="mission.picking" class="pick-hint">
-      点击地图选择{{ mission.picking === 'start' ? '起点' : '终点' }}
-      <button @click="mission.picking = null">取消</button>
+      点击地图选择{{ pickLabel }}
+      <button @click="cancelPick">取消</button>
     </div>
 
     <div class="map-status">
@@ -28,6 +28,7 @@
     <div class="map-legend">
       <span><i class="dot start"></i>起点</span>
       <span><i class="dot goal"></i>终点</span>
+      <span v-if="mission.clarify.open"><i class="dot clarify"></i>待确认任务点</span>
       <span><i class="dot return"></i>返航</span>
       <span><i class="dot uav"></i>无人机</span>
       <span class="credit">© OpenStreetMap</span>
@@ -36,7 +37,7 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import * as Cesium from 'cesium';
 import 'cesium/Build/Cesium/Widgets/widgets.css';
 import { useFleetStore } from '../stores/fleet';
@@ -60,6 +61,7 @@ let buildingPrimitive: Cesium.Primitive | null = null;
 let routeSource: Cesium.CustomDataSource | null = null;
 let draftSource: Cesium.CustomDataSource | null = null;
 let taskSource: Cesium.CustomDataSource | null = null;
+let clarifySource: Cesium.CustomDataSource | null = null;
 let fleetSource: Cesium.CustomDataSource | null = null;
 let clickHandler: Cesium.ScreenSpaceEventHandler | null = null;
 let resizeObserver: ResizeObserver | null = null;
@@ -73,6 +75,25 @@ const REGION_COLOR = Cesium.Color.fromCssColorString('#2563eb');
 const RETURN_COLOR = Cesium.Color.fromCssColorString('#7c3aed');
 const STOP_COLOR = Cesium.Color.fromCssColorString('#f59e0b');
 const STOP_TEXT_COLOR = Cesium.Color.fromCssColorString('#92400e');
+/** 补点弹框预览用天蓝，和起点绿、终点红、停靠橙都不撞 */
+const CLARIFY_COLOR = Cesium.Color.fromCssColorString('#0ea5e9');
+const CLARIFY_TEXT_COLOR = Cesium.Color.fromCssColorString('#0369a1');
+
+/** 选点提示文案：任务点要带上是哪一行 */
+const pickLabel = computed(() => {
+  if (mission.picking === 'start') return '起点';
+  if (mission.picking === 'goal') return '终点';
+  if (mission.picking === 'task') {
+    const row = mission.clarify.rows.find((item) => item.key === mission.clarify.pickingKey);
+    return row ? `「${row.name}」的位置` : '任务点位置';
+  }
+  return '';
+});
+
+function cancelPick() {
+  if (mission.picking === 'task') mission.clarifyCancelPick();
+  else mission.picking = null;
+}
 
 function setMode(next: '3d' | '2d') {
   if (!viewer || mode.value === next) return;
@@ -211,10 +232,12 @@ function setupViewer() {
   routeSource = new Cesium.CustomDataSource('route');
   draftSource = new Cesium.CustomDataSource('draft');
   taskSource = new Cesium.CustomDataSource('tasks');
+  clarifySource = new Cesium.CustomDataSource('clarify');
   fleetSource = new Cesium.CustomDataSource('fleet');
   void viewer.dataSources.add(routeSource);
   void viewer.dataSources.add(draftSource);
   void viewer.dataSources.add(taskSource);
+  void viewer.dataSources.add(clarifySource);
   void viewer.dataSources.add(fleetSource);
 
   viewer.camera.lookAt(
@@ -235,6 +258,10 @@ function setupViewer() {
       mission.draft.goal = lonLat;
       mission.picking = null;
       drawDraft();
+    } else if (mission.picking === 'task') {
+      // 补点弹框等着的那个任务点：坐标直接回填到对应行
+      mission.clarifyApplyPoint(lonLat.lon, lonLat.lat);
+      drawClarify();
     } else {
       void mission.queryClearance(lonLat.lon, lonLat.lat);
     }
@@ -525,7 +552,7 @@ function drawDraft() {
   source.entities.removeAll();
   // 只有在地图上选点时才画草稿点：否则那两个默认点会长期停在布达拉宫，
   // 和真实航线混在一起，看起来像「起点永远在布达拉宫」。
-  if (!mission.picking) return;
+  if (mission.picking !== 'start' && mission.picking !== 'goal') return;
   const alt = mission.draft.flightAltitude;
   source.entities.add({
     position: cartesian(mission.draft.start.lon, mission.draft.start.lat, alt),
@@ -601,6 +628,41 @@ function drawTasks() {
   });
 }
 
+/** 补点弹框打开时，把每行的位置/高度画出来：改一个数就能立刻看到点在哪、多高 */
+function drawClarify() {
+  const source = clarifySource;
+  if (!source) return;
+  source.entities.removeAll();
+  if (!mission.clarify.open) return;
+
+  mission.clarify.rows.forEach((row, index) => {
+    if (row.lon === null || row.lat === null) return;
+    const alt = Number.isFinite(row.alt) ? Math.max(1, row.alt) : 80;
+    source.entities.add({
+      position: cartesian(row.lon, row.lat, alt),
+      point: {
+        pixelSize: 12,
+        color: CLARIFY_COLOR,
+        outlineColor: Cesium.Color.WHITE,
+        outlineWidth: 2.5,
+      },
+      label: labelOpts(`${index + 1} ${row.name} · ${alt}m`, CLARIFY_TEXT_COLOR),
+    });
+    // 点到地面的虚线，一眼看出这个任务点定在多高
+    source.entities.add({
+      polyline: {
+        positions: [cartesian(row.lon, row.lat, 0), cartesian(row.lon, row.lat, alt)],
+        width: 1.5,
+        arcType: Cesium.ArcType.NONE,
+        material: new Cesium.PolylineDashMaterialProperty({
+          color: CLARIFY_COLOR.withAlpha(0.75),
+          dashLength: 8,
+        }),
+      },
+    });
+  });
+}
+
 onMounted(() => {
   setupViewer();
   window.addEventListener('keydown', onEscape);
@@ -617,6 +679,11 @@ onMounted(() => {
   watch(
     () => mission.taskPoints,
     () => drawTasks(),
+    { deep: true, immediate: true },
+  );
+  watch(
+    () => [mission.clarify.open, mission.clarify.rows, mission.clarify.pickingKey] as const,
+    () => drawClarify(),
     { deep: true, immediate: true },
   );
   watch(
@@ -824,6 +891,9 @@ defineExpose({ setMode });
 }
 .dot.uav {
   background: #2563eb;
+}
+.dot.clarify {
+  background: #0ea5e9;
 }
 .dot.return {
   background: #7c3aed;

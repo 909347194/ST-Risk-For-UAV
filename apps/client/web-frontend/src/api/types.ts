@@ -170,7 +170,33 @@ export interface ParseResult {
   returnHome?: boolean;
   /** LLM 没吐结果、降级成规则解析 */
   degraded?: boolean;
+  /** 句子里识别到的飞行高度（米）；没说为 null —— 前端会弹框问 */
+  altitude?: number | null;
   allocation?: AllocationResult;
+}
+
+/** 422 里带回来的单个任务点：前端弹框逐点补位置与高度 */
+export interface ClarifyTaskInfo {
+  /** 在解析结果 tasks 里的下标，回传 locations 时按它对位 */
+  index: number;
+  name: string;
+  place: string | null;
+  /** 命中地名库时的经纬度；没命中为 null，用 x/y 自行换算 */
+  lon: number | null;
+  lat: number | null;
+  x: number;
+  y: number;
+  z: number;
+  suggestions: string[];
+  resolved: boolean;
+}
+
+/** POST /nl/parse 的 422 报文体：地名没落地时让前端弹框补点 */
+export interface ParseClarifyPayload {
+  message: string;
+  unrecognized: string[];
+  suggestions: Array<{ index: number; place: string; suggestions: string[] }>;
+  tasks: ClarifyTaskInfo[];
 }
 
 export interface TaskAllocation {

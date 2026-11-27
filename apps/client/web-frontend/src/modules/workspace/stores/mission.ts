@@ -1,11 +1,12 @@
 // 任务编排 store — 对话驱动 + 手动工具共用同一套执行逻辑
 
 import { defineStore } from 'pinia';
-import { computed, reactive, ref } from 'vue';
-import { errorText, nodeApi } from '@/api/node';
+import { computed, reactive, ref, watch } from 'vue';
+import { errorText, nodeApi, parseClarifyPayload } from '@/api/node';
 import { pythonApi } from '@/api/python';
 import type {
   AllocationResult,
+  ClarifyTaskInfo,
   ClearanceResult,
   ParseResult,
   ParsedTask,
@@ -26,7 +27,26 @@ function clampAlt(value: number): number {
   return Math.max(ALT_MIN_M, Math.min(ALT_MAX_M, value));
 }
 
-export type PickTarget = 'start' | 'goal' | null;
+export type PickTarget = 'start' | 'goal' | 'task' | null;
+
+/**
+ * 「补充任务点」弹框里的一行。
+ *
+ * 位置可能来自地名库/模型（fromParse=true），也可能是空白等用户点图；
+ * 高度按点单独给，确认后随 locations 回传，成为该任务点的 z。
+ */
+export interface ClarifyRow {
+  key: string;
+  name: string;
+  lon: number | null;
+  lat: number | null;
+  /** 该任务点高度（米，相对地面） */
+  alt: number;
+  /** 地名没命中时库里的相似项，纯提示 */
+  suggestions: string[];
+  /** 位置是解析阶段就定下来的（不是用户刚点的） */
+  fromParse: boolean;
+}
 
 export interface TaskPoint {
   id: string;
@@ -111,6 +131,11 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     speed: 12,
     searchMargin: 150,
     taskId: 'task-01',
+    /**
+     * 高度是否已经由用户明确给过（句子里说了「80 米」或在弹框里确认过）。
+     * false 时遇到没说高度的指令会弹框问一次，问过就不再打扰。
+     */
+    altitudeLocked: false,
   });
 
   const plan = ref<PlanResult | null>(null);
@@ -130,6 +155,27 @@ export const useMissionStore = defineStore('workspace-mission', () => {
   const routeVersion = ref(0);
   const focus = ref<{ lon: number; lat: number; alt: number; ts: number } | null>(null);
   const mapNotice = ref('');
+
+  /**
+   * 补点弹框状态：自然语言里没识别到任务点位置 / 高度时打开。
+   * rows 就是弹框里的表单项，地图选点直接写回对应行，确认后按行生成 locations。
+   */
+  const clarify = reactive({
+    open: false,
+    instruction: '',
+    reason: '',
+    rows: [] as ClarifyRow[],
+    /** 正在地图上给哪一行选点（此时弹框让位，地图可点） */
+    pickingKey: null as string | null,
+    error: '',
+    submitting: false,
+    /**
+     * 解析已经成功、只是缺位置/高度时保留这份结果：
+     * 确认后就地打补丁，不再多花一次模型调用（也避免两次解析任务对不上）。
+     * 首次解析就 422 时为 null，需要带坐标重新解析。
+     */
+    parsed: null as ParseResult | null,
+  });
 
   const canPlan = computed(() => Boolean(draft.start.lon && draft.goal.lon));
 
@@ -305,6 +351,273 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     return null;
   }
 
+  /** 任务点的经纬度：优先地名库命中点，其次把局部米制坐标换算回来（用户手工点的点没有 poi） */
+  function taskLonLat(task: ParsedTask): { lon: number; lat: number } | null {
+    if (task.poi) return { lon: task.poi.lon, lat: task.poi.lat };
+    const fleet = useFleetStore();
+    return localToLonLat(task.position.x, task.position.y, fleet.frame);
+  }
+
+  /** 位置可用（有坐标、不是占位）的任务点，统一给规划/分配流程用 */
+  function usableTasks(parsed: ParseResult): Array<{ task: ParsedTask; lon: number; lat: number }> {
+    const out: Array<{ task: ParsedTask; lon: number; lat: number }> = [];
+    for (const task of parsed.tasks) {
+      if (task.coordinateMissing) continue;
+      const pos = taskLonLat(task);
+      if (!pos) continue;
+      out.push({ task, lon: pos.lon, lat: pos.lat });
+    }
+    return out;
+  }
+
+  // ── 补点弹框 ────────────────────────────────────────────────
+  let clarifySeq = 0;
+
+  function makeRow(input: Partial<ClarifyRow> & { name: string; alt: number }): ClarifyRow {
+    clarifySeq += 1;
+    return {
+      key: `clarify-${clarifySeq}`,
+      name: input.name,
+      lon: input.lon ?? null,
+      lat: input.lat ?? null,
+      alt: input.alt,
+      suggestions: input.suggestions ?? [],
+      fromParse: input.fromParse ?? false,
+    };
+  }
+
+  /** 解析成功时的行：位置/高度都按识别结果预填，用户只需改不对的那几个 */
+  function rowsFromParse(parsed: ParseResult, alt: number): ClarifyRow[] {
+    const rows = parsed.tasks.map((task, i) => {
+      const pos = taskLonLat(task);
+      return makeRow({
+        name: (task.place || task.name || `任务点${i + 1}`).trim(),
+        lon: pos?.lon ?? null,
+        lat: pos?.lat ?? null,
+        alt: clampAlt(task.position.z || alt),
+        fromParse: Boolean(pos),
+      });
+    });
+    return rows.length > 0 ? rows : [makeRow({ name: '任务点1', alt })];
+  }
+
+  /** 422 时的行：后端把整张任务点清单带回来了，没落地的点留空等用户点图 */
+  function rowsFromClarify(tasks: ClarifyTaskInfo[], alt: number): ClarifyRow[] {
+    if (tasks.length === 0) return [makeRow({ name: '任务点1', alt })];
+    return tasks.map((task, i) => ({
+      key: `clarify-422-${task.index}-${i}`,
+      name: (task.place || task.name || `任务点${i + 1}`).trim(),
+      lon: task.resolved ? task.lon : null,
+      lat: task.resolved ? task.lat : null,
+      alt: clampAlt(task.z || alt),
+      suggestions: task.suggestions ?? [],
+      fromParse: task.resolved,
+    }));
+  }
+
+  function openClarify(input: {
+    instruction: string;
+    rows: ClarifyRow[];
+    reason: string;
+    parsed: ParseResult | null;
+  }) {
+    clarify.open = true;
+    clarify.instruction = input.instruction;
+    clarify.rows = input.rows;
+    clarify.reason = input.reason;
+    clarify.parsed = input.parsed;
+    clarify.pickingKey = null;
+    clarify.error = '';
+    clarify.submitting = false;
+
+    // 弹框靠左停靠，镜头挪到任务点中间，右侧地图正好能看到要确认的点
+    const placed = input.rows.filter(
+      (row): row is ClarifyRow & { lon: number; lat: number } => row.lon !== null && row.lat !== null,
+    );
+    if (placed.length > 0) {
+      const lons = placed.map((row) => row.lon);
+      const lats = placed.map((row) => row.lat);
+      const minLon = Math.min(...lons);
+      const maxLon = Math.max(...lons);
+      const minLat = Math.min(...lats);
+      const maxLat = Math.max(...lats);
+      const spanM = Math.max(maxLon - minLon, maxLat - minLat) * 111_000;
+      focus.value = {
+        lon: (minLon + maxLon) / 2,
+        lat: (minLat + maxLat) / 2,
+        alt: Math.max(800, spanM * 2),
+        ts: Date.now(),
+      };
+    }
+  }
+
+  function closeClarify() {
+    clarify.open = false;
+    clarify.rows = [];
+    clarify.reason = '';
+    clarify.pickingKey = null;
+    clarify.error = '';
+    clarify.parsed = null;
+  }
+
+  function clarifyAddRow() {
+    const alt = clarify.rows[0]?.alt ?? clampAlt(draft.flightAltitude);
+    clarify.rows.push(makeRow({ name: `任务点${clarify.rows.length + 1}`, alt }));
+  }
+
+  function clarifyRemoveRow(key: string) {
+    if (clarify.rows.length <= 1) return;
+    clarify.rows = clarify.rows.filter((row) => row.key !== key);
+  }
+
+  /** 点「地图选点」：弹框让位，下一次地图点击写回这一行 */
+  function clarifyPick(key: string) {
+    clarify.pickingKey = key;
+    picking.value = 'task';
+  }
+
+  /** 地图点击回调（MapView 里 picking === 'task' 时调） */
+  function clarifyApplyPoint(lon: number, lat: number) {
+    const row = clarify.rows.find((item) => item.key === clarify.pickingKey);
+    if (row) {
+      row.lon = lon;
+      row.lat = lat;
+      row.fromParse = false;
+    }
+    clarify.pickingKey = null;
+    picking.value = null;
+  }
+
+  function clarifyCancelPick() {
+    clarify.pickingKey = null;
+    picking.value = null;
+  }
+
+  function clarifyCancel() {
+    const session = useSessionStore();
+    closeClarify();
+    if (picking.value === 'task') picking.value = null;
+    session.pushMessage(
+      'assistant',
+      '已取消，本次没有执行。需要的话把任务点位置或高度直接补在句子里（例：从布达拉宫飞往八廓街，高度 80 米）再发一次。',
+      'info',
+    );
+  }
+
+  /** 确认后的 coordinates：经纬度 → 局部米制，z 就是用户给的任务点高度 */
+  function clarifyLocations(rows: ClarifyRow[]) {
+    const fleet = useFleetStore();
+    return rows.map((row) => {
+      const local = lonLatToLocal(row.lon as number, row.lat as number, fleet.frame);
+      if (!local) throw new Error('空域模型未加载，无法把手填经纬度换算成局部坐标');
+      return { x: local.x, y: local.y, z: clampAlt(row.alt), name: row.name.trim() || '任务点' };
+    });
+  }
+
+  /**
+   * 用确认过的行覆盖解析结果：位置一律以用户确认的为准，
+   * 因此 poi 置空、positionSource 记为 caller，规划时按 position 反算经纬度。
+   */
+  function patchParsed(parsed: ParseResult, locations: ReturnType<typeof clarifyLocations>): ParseResult {
+    const tasks: ParsedTask[] = locations.map((loc, i) => {
+      const base = parsed.tasks[i];
+      return {
+        id: base?.id ?? `manual-${Date.now().toString(36)}-${i}`,
+        name: loc.name || base?.name || `任务${i + 1}`,
+        place: base?.place ?? null,
+        poi: null,
+        position: { x: loc.x, y: loc.y, z: loc.z },
+        priority: base?.priority ?? 'medium',
+        payload_weight: base?.payload_weight ?? 0,
+        time_limit: base?.time_limit ?? null,
+        positionSource: 'caller',
+        coordinateMissing: false,
+      };
+    });
+    return {
+      ...parsed,
+      tasks,
+      request: {
+        ...parsed.request,
+        tasks: tasks.map(({ id, position, priority, payload_weight, time_limit }) => ({
+          id,
+          position,
+          priority,
+          payload_weight,
+          time_limit,
+        })),
+      },
+    };
+  }
+
+  async function clarifyConfirm() {
+    const session = useSessionStore();
+    const rows = clarify.rows;
+    if (rows.length === 0) return;
+
+    const empty = rows.find((row) => row.lon === null || row.lat === null);
+    if (empty) {
+      clarify.error = `「${empty.name}」还没有位置：点「地图选点」在地图上点一下，或直接填经纬度`;
+      return;
+    }
+    const badAlt = rows.find((row) => !Number.isFinite(row.alt) || row.alt < ALT_MIN_M || row.alt > ALT_MAX_M);
+    if (badAlt) {
+      clarify.error = `「${badAlt.name}」的高度要在 ${ALT_MIN_M}–${ALT_MAX_M} m 之间（规划器真高带）`;
+      return;
+    }
+
+    clarify.submitting = true;
+    clarify.error = '';
+    busy.value = 'parse';
+    const instruction = clarify.instruction;
+    const alt = clampAlt(Math.max(...rows.map((row) => row.alt)));
+
+    let parsed: ParseResult;
+    try {
+      const locations = clarifyLocations(rows);
+      parsed = clarify.parsed
+        ? patchParsed(clarify.parsed, locations)
+        : await nodeApi.parseInstruction(instruction, { locations });
+    } catch (err) {
+      // 补完还有没落地的点（模型这次识别的任务变多了等）：把新清单再摆回来
+      const again = parseClarifyPayload(err);
+      if (again) {
+        clarify.rows = rowsFromClarify(again.tasks, alt);
+        clarify.reason = '还有任务点没落地，再确认一次';
+        clarify.error = again.unrecognized.length
+          ? `仍没认出：${again.unrecognized.join('、')}`
+          : errorText(err);
+      } else {
+        clarify.error = errorText(err);
+      }
+      clarify.submitting = false;
+      busy.value = '';
+      return;
+    }
+
+    parseResult.value = parsed;
+    draft.flightAltitude = alt;
+    draft.altitudeLocked = true;
+    closeClarify();
+    clarify.submitting = false;
+    busy.value = '';
+
+    const chain = parsed.tasks
+      .map((task, i) => `${i + 1}.${task.name}（${parsed.request.tasks[i]?.position.z ?? alt} m）`)
+      .join(' ');
+    session.pushMessage('assistant', `已按你确认的任务点执行：${chain}`, 'info');
+
+    // 执行阶段单独兜：弹框已关，失败必须落到对话里，不能塞进看不到的 clarify.error
+    try {
+      await dispatchFlow(instruction, parsed, alt);
+    } catch (err) {
+      const message = errorText(err);
+      session.pushMessage('assistant', message, 'error');
+      setLastAction('任务执行', 'fail', message);
+      await session.log({ action: '任务执行', status: 'fail', detail: message });
+    }
+  }
+
   async function persist() {
     const fleet = useFleetStore();
     const session = useSessionStore();
@@ -320,6 +633,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         allocationAlgorithm: draft.allocationAlgorithm,
         speed: draft.speed,
         searchMargin: draft.searchMargin,
+        altitudeLocked: draft.altitudeLocked,
       },
       lastPlan: plan.value
         ? {
@@ -353,9 +667,9 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     const start = overrides?.start ?? draft.start;
     const goal = overrides?.goal ?? draft.goal;
     const alt = clampAlt(overrides?.alt ?? draft.flightAltitude);
-    const uavId = overrides?.uavId ?? fleet.selectedUavId ?? 'uav-01';
+    // selectedUavId 可能是空串（状态恢复/机队未加载），?? 兜不住，这里用 || 落到默认机
+    const uavId = overrides?.uavId || fleet.selectedUavId || fleet.uavs[0]?.id || 'uav-01';
     const speed = fleet.uavs.find((u) => u.id === uavId)?.speed ?? draft.speed;
-
     busy.value = 'plan';
     try {
       const result = await nodeApi.plan({
@@ -545,10 +859,9 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     }
   }
 
-  /** 对话入口：判断意图，分别走航线规划 / 任务分配 */
+  /** 对话入口：解析 → 缺任务点位置/高度就弹框补 → 再走航线规划 / 任务分配 */
   async function sendInstruction(text: string) {
     const session = useSessionStore();
-    const fleet = useFleetStore();
     const content = text.trim();
     if (!content || chatBusy.value) return;
 
@@ -565,61 +878,123 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     }
 
     chatBusy.value = true;
-    const wantsAllocation = /(分配|派|调度|几架|架次|运力)/.test(content) && !/(航线|规划|航迹)/.test(content);
-    let flow: 'tour' | 'allocate' | 'plan' = wantsAllocation ? 'allocate' : 'plan';
-    const flowLabel = () => (flow === 'plan' ? '航线规划' : flow === 'tour' ? '单机巡回' : '任务分配');
+    busy.value = 'parse';
     try {
-      // 先解析一次：两条流都要用它，单机巡回也要靠它判定
-      busy.value = 'parse';
+      // 先解析一次：三条流都要用它，单机巡回也要靠它判定
       const parsed = await nodeApi.parseInstruction(content);
       parseResult.value = parsed;
       busy.value = '';
-
-      if (parsed.singleCraftTour) {
-        flow = 'tour';
-        await tourFlow(content, parsed);
-      } else if (wantsAllocation) {
-        await allocationFlow(content, parsed);
-      } else {
-        await planFlow(content, parsed);
-      }
+      await handleParsed(content, parsed);
     } catch (err) {
+      busy.value = '';
+      // 地名没落地：不是失败，而是「信息不全」——弹框让用户补位置与高度
+      const payload = parseClarifyPayload(err);
+      if (payload) {
+        const alt = clampAlt(altitudeFromText(content) ?? draft.flightAltitude);
+        openClarify({
+          instruction: content,
+          rows: rowsFromClarify(payload.tasks, alt),
+          reason: payload.unrecognized.length
+            ? `没认出「${payload.unrecognized.join('、')}」在哪`
+            : '有任务点没落到地图上',
+          parsed: null,
+        });
+        session.pushMessage(
+          'assistant',
+          `没识别到「${payload.unrecognized.join('、') || '任务点'}」的具体位置。请在弹框里点图或填经纬度，并把每个任务点的高度确认一下，我按你定的点执行。`,
+          'info',
+        );
+        return;
+      }
       const message = errorText(err);
       session.pushMessage('assistant', message, 'error');
-      setLastAction(flowLabel(), 'fail', message);
-      void session.log({ action: flowLabel(), status: 'fail', detail: message });
+      setLastAction('任务解析', 'fail', message);
+      void session.log({ action: '任务解析', status: 'fail', detail: message });
     } finally {
       chatBusy.value = false;
       busy.value = '';
     }
   }
 
-  async function planFlow(text: string, parsed: ParseResult) {
+  /**
+   * 解析结果分流：位置/高度缺了先弹框问，齐了直接执行。
+   * 高度只在「用户没说过、也没确认过」时问一次，确认后 altitudeLocked 记住不再打扰。
+   */
+  async function handleParsed(text: string, parsed: ParseResult) {
+    const session = useSessionStore();
+    const recognized = altitudeFromText(text) ?? parsed.altitude ?? null;
+    const alt = clampAlt(recognized ?? draft.flightAltitude);
+    const rows = rowsFromParse(parsed, alt);
+
+    const missingPos = rows.some((row) => row.lon === null || row.lat === null);
+    const missingAlt = recognized === null && !draft.altitudeLocked;
+    const noTask = parsed.tasks.length === 0;
+
+    if (missingPos || missingAlt || noTask) {
+      const missing: string[] = [];
+      if (noTask || missingPos) missing.push('任务点位置');
+      if (missingAlt) missing.push('飞行高度');
+      openClarify({
+        instruction: text,
+        rows,
+        reason: noTask
+          ? '这句话里没说清要去哪，请在地图上点出任务点'
+          : `没识别到${missing.join('和')}`,
+        parsed,
+      });
+      const list = rows
+        .map((row, i) => `${i + 1}. ${row.name}${row.lon === null ? '（位置待定）' : ''}`)
+        .join('　');
+      session.pushMessage(
+        'assistant',
+        noTask
+          ? '这句话里没有可落地的任务点：请在弹框里点出位置、填好高度，我再继续。'
+          : `识别到 ${rows.length} 个任务点：${list}。缺${missing.join('和')}，请在弹框里确认后执行。`,
+        'info',
+      );
+      return;
+    }
+
+    if (recognized !== null) {
+      draft.altitudeLocked = true;
+      draft.flightAltitude = alt;
+    }
+    await dispatchFlow(text, parsed, alt);
+  }
+
+  /** 走哪条流：单机巡回 > 任务分配 > 航线规划 */
+  async function dispatchFlow(text: string, parsed: ParseResult, alt: number) {
+    const wantsAllocation =
+      /(分配|派|调度|几架|架次|运力)/.test(text) && !/(航线|规划|航迹)/.test(text);
+    if (parsed.singleCraftTour) await tourFlow(text, parsed, alt);
+    else if (wantsAllocation) await allocationFlow(text, parsed, alt);
+    else await planFlow(text, parsed, alt);
+  }
+
+  async function planFlow(text: string, parsed: ParseResult, altOverride?: number) {
     const session = useSessionStore();
     const fleet = useFleetStore();
 
-    const usable = parsed.tasks.filter((t) => t.poi && !t.coordinateMissing);
+    const usable = usableTasks(parsed);
     if (usable.length === 0) {
-      throw new Error('没有从这句话里识别到真实地名，试试「从布达拉宫飞往八廓街，80 米」。');
+      throw new Error('没有从这句话里识别到任务点，试试「从布达拉宫飞往八廓街，80 米」。');
     }
 
     // 只说了目的地时，起点取有机可飞的那一架，不再回落到固定在布达拉宫的默认点
     let start = preferredStartLonLat() ?? { ...DEFAULT_START };
-    let goal = { ...DEFAULT_GOAL };
+    const last = usable[usable.length - 1];
     if (usable.length >= 2) {
-      start = { lon: usable[0].poi!.lon, lat: usable[0].poi!.lat };
-      goal = { lon: usable[usable.length - 1].poi!.lon, lat: usable[usable.length - 1].poi!.lat };
-    } else {
-      goal = { lon: usable[0].poi!.lon, lat: usable[0].poi!.lat };
+      start = { lon: usable[0].lon, lat: usable[0].lat };
     }
+    const goal = { lon: last.lon, lat: last.lat };
 
-    const alt = clampAlt(altitudeFromText(text) ?? draft.flightAltitude);
-    const uavId = fleet.selectedUavId ?? fleet.uavs[0]?.id ?? 'uav-01';
+    const alt = clampAlt(altOverride ?? altitudeFromText(text) ?? draft.flightAltitude);
+    const uavId = fleet.selectedUavId || fleet.uavs[0]?.id || 'uav-01';
     const route = await runPlan({ start, goal, alt, silent: true });
 
     // 识别到的任务立刻进左侧「任务」栏，并成为当前显示的任务
     const task = addTask({
-      title: summarize(usable, text),
+      title: summarize(usable.map((u) => u.task), text),
       kind: 'route',
       instruction: text,
       start: { ...start },
@@ -637,7 +1012,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     const warnings = parsed.warnings.length > 0 ? `\n提示：${parsed.warnings.join('；')}` : '';
     session.pushMessage(
       'assistant',
-      `【${task.title}】航线已生成：${usable[0].name} → ${usable[usable.length - 1].name}，巡航 ${route.flightAltitude ?? alt} m，航程 ${fmtDistance(route.plan.totalDistance)}，预计 ${fmtDuration(route.plan.estimatedTime)}，${route.plan.waypointCount} 个航点。左侧任务栏点它可随时回看这条航线。${warnings}`,
+      `【${task.title}】航线已生成：${usable[0].task.name} → ${last.task.name}，巡航 ${route.flightAltitude ?? alt} m，航程 ${fmtDistance(route.plan.totalDistance)}，预计 ${fmtDuration(route.plan.estimatedTime)}，${route.plan.waypointCount} 个航点。左侧任务栏点它可随时回看这条航线。${warnings}`,
       'plan',
       {
         taskId: task.id,
@@ -709,22 +1084,25 @@ export const useMissionStore = defineStore('workspace-mission', () => {
    * 同一架机按顺序飞完所有点，末尾按需返航，全程一条航线。
    * 不能交给分配器：CW/匈牙利会把三个点拆给多架机（用户看到的「两台无人机」）。
    */
-  async function tourFlow(text: string, parsed: ParseResult) {
+  async function tourFlow(text: string, parsed: ParseResult, altOverride?: number) {
     const session = useSessionStore();
     const fleet = useFleetStore();
-    const usable = parsed.tasks.filter((t) => t.poi && !t.coordinateMissing);
-    if (usable.length < 2) throw new Error('单机巡回至少需要两个真实地名，试试「派一架无人机巡航大昭寺、八廓街」。');
+    const usable = usableTasks(parsed);
+    if (usable.length < 2) throw new Error('单机巡回至少需要两个任务点，试试「派一架无人机巡航大昭寺、八廓街」。');
     if (!fleet.model) throw new Error('空域模型未加载');
 
-    const alt = clampAlt(altitudeFromText(text) ?? draft.flightAltitude);
+    const alt = clampAlt(altOverride ?? altitudeFromText(text) ?? draft.flightAltitude);
     const returnHome = parsed.returnHome !== false;
-    const stops = usable.map((t) => ({
-      name: String(t.poi!.name).split(/\s+/)[0] || t.name,
-      lon: t.poi!.lon,
-      lat: t.poi!.lat,
-      x: t.position.x,
-      y: t.position.y,
+    // 每个停靠点用它自己的高度（弹框里逐点确认过），航线巡航高度取最大那个
+    const stops = usable.map(({ task, lon, lat }) => ({
+      name: (task.place || task.name || '停靠点').split(/\s+/)[0],
+      lon,
+      lat,
+      x: task.position.x,
+      y: task.position.y,
+      alt: clampAlt(task.position.z || alt),
     }));
+    const cruiseAlt = Math.max(...stops.map((s) => s.alt));
 
     const assignee = pickTourUav(stops, returnHome);
     const start = uavLonLat(assignee.id) ?? preferredStartLonLat() ?? { ...DEFAULT_START };
@@ -735,10 +1113,10 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         modelId: fleet.modelId,
         uavId: assignee.id,
         taskId: `tour-${Date.now().toString(36)}`,
-        start: { ...start, alt },
-        stops: stops.map((s) => ({ lon: s.lon, lat: s.lat, alt })),
+        start: { ...start, alt: cruiseAlt },
+        stops: stops.map((s) => ({ lon: s.lon, lat: s.lat, alt: s.alt })),
         returnToStart: returnHome,
-        flightAltitude: alt,
+        flightAltitude: cruiseAlt,
         searchMargin: draft.searchMargin,
         algorithm: draft.algorithm,
         speed: assignee.speed || draft.speed,
@@ -746,12 +1124,12 @@ export const useMissionStore = defineStore('workspace-mission', () => {
 
       const route = toMissionRoute(result, stops);
       const task = addTask({
-        title: summarizeTour(usable, text),
+        title: summarizeTour(usable.map((u) => u.task), text),
         kind: 'route',
         instruction: text,
         start: { ...start },
         goal: { lon: stops[stops.length - 1].lon, lat: stops[stops.length - 1].lat },
-        alt,
+        alt: cruiseAlt,
         uavId: assignee.id,
         algorithm: draft.algorithm,
         plan: null,
@@ -768,7 +1146,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       routeVersion.value += 1;
       draft.start = { ...start };
       draft.goal = { ...task.goal };
-      draft.flightAltitude = alt;
+      draft.flightAltitude = cruiseAlt;
 
       const lons = stops.map((s) => s.lon);
       const lats = stops.map((s) => s.lat);
@@ -779,7 +1157,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         ts: Date.now(),
       };
 
-      const chain = `${stops.map((s, i) => `${i + 1}.${s.name}`).join(' → ')}${route.returnHome ? ' → 返航' : ''}`;
+      const chain = `${stops.map((s, i) => `${i + 1}.${s.name}(${s.alt}m)`).join(' → ')}${route.returnHome ? ' → 返航' : ''}`;
       const detail = `${route.waypointCount} 航点 · ${route.legs.length} 段${route.returnHome ? '（含返航）' : ''}`;
       setLastAction('航线规划', 'ok', `${task.title} · ${fmtDistance(route.totalDistance)} · ${detail}`);
       await session.log({ action: '航线规划', status: 'ok', detail: `${task.title} ${detail}` });
@@ -788,7 +1166,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       const warnings = parsed.warnings.length > 0 ? `\n提示：${parsed.warnings.join('；')}` : '';
       session.pushMessage(
         'assistant',
-        `【${task.title}】由 1 架 ${assignee.id} 依次飞：${chain}。\n总航程 ${fmtDistance(route.totalDistance)}，预计 ${fmtDuration(route.estimatedTime)}，${route.waypointCount} 个航点，巡航 ${alt} m，算法 ${route.algorithm}。${warnings}`,
+        `【${task.title}】由 1 架 ${assignee.id} 依次飞：${chain}。\n总航程 ${fmtDistance(route.totalDistance)}，预计 ${fmtDuration(route.estimatedTime)}，${route.waypointCount} 个航点，巡航 ${cruiseAlt} m，算法 ${route.algorithm}。${warnings}`,
         'plan',
         {
           distance: route.totalDistance,
@@ -807,23 +1185,23 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     }
   }
 
-  async function allocationFlow(text: string, parsed: ParseResult) {
+  async function allocationFlow(text: string, parsed: ParseResult, altOverride?: number) {
     const session = useSessionStore();
     const fleet = useFleetStore();
 
-    const usable = parsed.tasks.filter((t) => t.poi && !t.coordinateMissing);
+    const usable = usableTasks(parsed);
     if (usable.length === 0) {
       throw new Error('没识别到任务地点，试试「派三架无人机去大昭寺」。');
     }
 
-    taskPoints.value = usable.map((t) => ({
-      id: t.id,
-      name: t.name,
-      lon: t.poi!.lon,
-      lat: t.poi!.lat,
-      priority: t.priority,
+    taskPoints.value = usable.map(({ task, lon, lat }) => ({
+      id: task.id,
+      name: task.name,
+      lon,
+      lat,
+      priority: task.priority,
     }));
-    focus.value = { lon: usable[0].poi!.lon, lat: usable[0].poi!.lat, alt: 2600, ts: Date.now() };
+    focus.value = { lon: usable[0].lon, lat: usable[0].lat, alt: 2600, ts: Date.now() };
 
     // 话里没点名算法时，用界面上选中的那个，而不是永远 hungarian
     const explicitAlgorithm = /(匈牙利|拍卖|蚁群|差分|hungarian|auction|\bcw\b|\bde\b)/i.test(text);
@@ -838,18 +1216,18 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     });
 
     // 每个识别到的任务都进左侧任务栏；点它才显示对应无人机到该点的航线
-    const created: MissionTask[] = usable.map((t) => {
-      const assignee = result.allocations.find((a) => a.task_id === t.id)?.uav_id ?? null;
+    const created: MissionTask[] = usable.map(({ task, lon, lat }) => {
+      const assignee = result.allocations.find((a) => a.task_id === task.id)?.uav_id ?? null;
       const start = uavLonLat(assignee) ?? preferredStartLonLat() ?? { ...draft.start };
-      const alt = clampAlt(draft.flightAltitude);
+      const alt = clampAlt(altOverride ?? task.position.z ?? draft.flightAltitude);
       return addTask({
-        title: summarize([t], text),
+        title: summarize([task], text),
         kind: 'allocation',
         instruction: text,
         start: { ...start },
-        goal: { lon: t.poi!.lon, lat: t.poi!.lat },
+        goal: { lon, lat },
         alt,
-        uavId: assignee ?? fleet.selectedUavId ?? 'uav-01',
+        uavId: assignee || fleet.selectedUavId || 'uav-01',
         algorithm: draft.algorithm,
         plan: null,
         assignee,
@@ -861,7 +1239,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     const unassigned = result.unassigned_tasks.length > 0 ? `\n未分配：${result.unassigned_tasks.join('、')}` : '';
     session.pushMessage(
       'assistant',
-      `识别到 ${usable.length} 个任务（${usable.map((t) => `${t.name}/${PRIORITY_TEXT[t.priority] ?? t.priority}`).join('、')}），算法 ${result.algorithm_used}。\n${lines.join('\n')}${unassigned}\n已加入左侧任务栏，点任意一条即可查看该任务的航线。`,
+      `识别到 ${usable.length} 个任务（${usable.map(({ task }) => `${task.name}/${PRIORITY_TEXT[task.priority] ?? task.priority}`).join('、')}），算法 ${result.algorithm_used}。\n${lines.join('\n')}${unassigned}\n已加入左侧任务栏，点任意一条即可查看该任务的航线。`,
       'allocate',
       { allocations: result.allocations.length, unassigned: result.unassigned_tasks.length, algorithm: result.algorithm_used },
     );
@@ -882,6 +1260,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       if (savedDraft.allocationAlgorithm) draft.allocationAlgorithm = savedDraft.allocationAlgorithm;
       if (savedDraft.speed) draft.speed = savedDraft.speed;
       if (savedDraft.searchMargin) draft.searchMargin = savedDraft.searchMargin;
+      if (typeof savedDraft.altitudeLocked === 'boolean') draft.altitudeLocked = savedDraft.altitudeLocked;
     }
     const savedPlan = state.lastPlan as Record<string, unknown> | null;
     if (savedPlan) {
@@ -924,7 +1303,14 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     clearance.value = null;
     lastAction.value = null;
     routeVersion.value += 1;
+    closeClarify();
+    picking.value = null;
   }
+
+  // 任何来源把 picking 清空（Esc / 点取消 / 选完点）都要让弹框退出「等选点」状态
+  watch(picking, (value) => {
+    if (!value) clarify.pickingKey = null;
+  });
 
   return {
     draft,
@@ -946,6 +1332,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     routeVersion,
     focus,
     mapNotice,
+    clarify,
     canPlan,
     runPlan,
     runAllocation,
@@ -961,5 +1348,12 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     selectedUavLonLat,
     taskFromDraft,
     toLocalPoint,
+    clarifyAddRow,
+    clarifyRemoveRow,
+    clarifyPick,
+    clarifyApplyPoint,
+    clarifyCancelPick,
+    clarifyCancel,
+    clarifyConfirm,
   };
 });
