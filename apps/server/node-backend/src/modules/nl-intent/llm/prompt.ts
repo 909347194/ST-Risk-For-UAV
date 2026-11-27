@@ -22,6 +22,7 @@ export const NL_INTENT_SYSTEM_PROMPT = `你是一个无人机任务分配场景�
    - "1秒内/实时" → time_budget_ms = 1000
    - "500ms" → 500；"半秒" → 500
    - "10分钟内" → time_limit_sec = 600
+   - "80米高/高度100米/飞50米/一百米" → flight_altitude_m = 80 / 100 / 50 / 100（单位一律米）
 5. 字段判定依据（命中短语才填非 null 值）：
 
 | 字段 | 填 "single" 的说法 | 填 "multi" 的说法 |
@@ -39,6 +40,7 @@ export const NL_INTENT_SYSTEM_PROMPT = `你是一个无人机任务分配场景�
 | charging | true | "要充电""中途补电""换电""有充电站""电量不够要补" |
 | cooperative | true | "多架同时打同一个目标""协同围捕""多机配合打一点" |
 | has_dependencies | true | "先侦察再行动""A完成后才能去B""有先后顺序""前置任务" |
+| flight_altitude_m | 数值 | "80米高""高度100米""飞50米""一百米"；说不清具体数值就说 null |
 
 6. 如果 cooperative 或 has_dependencies 为 true：照常在 scenario 里填 true，并在 unsupported_reason 用中文说明原因（如"多机协同打击当前求解器不支持"）。
 7. priority 推断：用户说"紧急/加急/火警"→ urgent；"重要/优先"→ high；"普通/常规"→ medium；"不急"→ low。

@@ -559,8 +559,26 @@ cd ../python-fastapi-backend && python scripts/e2e_airspace_plan.py
 }
 ```
 
-坐标不用传 —— 指令里的地名就是坐标来源。`locations` 只在两种情况下用：前端点了图、
-或用户直接报了坐标；两者都没有又名查不到时，返回 **422 `未识别到真实地名`**。
+坐标不用传 —— 指令里的地名就是坐标来源。`locations` 是**用户确认过的任务点**：
+前端弹出「补充任务点」对话框后，用户在地图上点了位或手填经纬度，会连高度一起回传，
+按下标对应 `tasks`，并**优先于**地名库与模型给的坐标：
+
+```json
+{
+  "instruction": "派一架无人机依次去东边那三个点巡检",
+  "locations": [
+    { "x": 300, "y": -200, "z": 60, "name": "点位A" },
+    { "x": 600, "y": -150, "z": 55, "name": "点位B" }
+  ]
+}
+```
+
+- `z` 是该任务点的高度（米，AGL），会写进 `tasks[i].position.z`；
+- `name` 优先于模型归纳的任务名（用户在弹框里改过就以他填的为准）；
+- `locations` 比模型识别出的任务多时，多出来的点会直接补成任务（「三个点」这种没名没坐标的话全靠它）。
+
+地名查不到又没给 `locations[i]` 时，返回 **422 `未识别到真实地名`**，并把**整张任务点清单**
+（含已落地的点）一起带回去，前端据此弹框逐点补位置/高度（见下文）。
 
 返回：
 
@@ -580,6 +598,7 @@ cd ../python-fastapi-backend && python scripts/e2e_airspace_plan.py
   "unsupported": false,
   "unsupportedReason": null,
   "warnings": [],
+  "altitude": 80,
   "allocation": { "allocations": [], "unassigned_tasks": [], "algorithm_used": "cw" }
 }
 ```
@@ -595,6 +614,7 @@ snake_case，与 `AllocateRequest` 一一对应）。`allocation` 只在 `execut
 | `singleCraftTour` | `uavCount === 1` 且识别到 ≥2 个任务点：**一架机依次飞完**，不要调分配器 |
 | `returnHome` | 巡回末尾是否补返航段（原文说「不用回来」时为 false） |
 | `degraded` | LLM 没吐 `emit_plan`、本次用 POI 词典规则兜底解析 |
+| `altitude` | 原文里识别到的飞行高度（米）。**null = 没说**，前端据此弹框问高度 |
 
 `singleCraftTour: true` 时前端不调 `/tasks/allocate`（会拆成多架），改调
 `/airspace/plan-route` 并把 `returnToStart` 设成 `returnHome`。
@@ -622,13 +642,24 @@ LLM 只判断「是不是一架飞多点、机型是否异构」，算法由 ser
 | alias | 命中 `aliases`（alt_name / name:zh / 括号前核心名） | 「布达拉宫」→ 布达拉宫 |
 | fuzzy | 双向包含 | 「大昭」→ 大昭寺；「八廓街」→ 八廓街道 |
 
-都查不到就整单 422，不给半个方案：
+都查不到就整单 422，不给半个方案，并把**全部任务点**带回去（已落地的点也在里面，
+前端按下标回传 `locations` 才不会错位）：
 
 ```json
 { "message": "未识别到真实地名",
-  "unrecognized": ["火星基地", "赛博坦广场"],
-  "suggestions": [{ "place": "火星基地", "suggestions": [] }] }
+  "unrecognized": ["仓库巡检"],
+  "suggestions": [{ "index": 1, "place": "仓库巡检",
+                    "suggestions": ["置信仓库", "农资仓库"] }],
+  "tasks": [
+    { "index": 0, "name": "大昭寺巡检", "place": "大昭寺", "lon": 91.1318, "lat": 29.6529,
+      "x": 175.0, "y": 319.2, "z": 0, "suggestions": [], "resolved": true },
+    { "index": 1, "name": "仓库巡检", "place": null, "lon": null, "lat": null,
+      "x": 0, "y": 0, "z": 0, "suggestions": ["置信仓库"], "resolved": false }
+  ] }
 ```
+
+`resolved: false` 的点就是前端弹框里需要用户点图/填经纬度的那几行；
+`lon/lat` 为空时前端用 `x/y`（局部米制）自行换算。
 
 为什么不做 (0,0) 兜底：多个任务会挤在原点、分配代价恒为 0，看起来"成功了"其实全是假数据。
 
@@ -650,7 +681,7 @@ LLM 只判断「是不是一架飞多点、机型是否异构」，算法由 ser
 - 提到充电但 `charging_stations` 表不存在/为空
 - `time_budget_ms`、`return_mode` 是统筹求解（Python `POST /paths/solve`）的维度，`/tasks/allocate` 不消费 → 明说已忽略
 - 识别到 0 个任务（闲聊）→ 空报文 + 告警，而不是假装成功
-- 地名没命中但调用方传了 `locations[i]` → 用注入坐标，并写明「第 i 个地名未命中」
+- 地名没命中但调用方传了 `locations[i]` → 用注入坐标（含高度/名字），坐标来源记为 `caller`
 - `tasks` 表写入失败 → 本次结果照常返回，附加「任务只在响应里，未落库」
 
 ### 配置

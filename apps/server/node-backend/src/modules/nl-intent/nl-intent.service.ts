@@ -33,6 +33,8 @@ export interface ScenarioOut {
   heterogeneous: boolean | null;
   charging: boolean | null;
   time_budget_ms: number | null;
+  /** 飞行高度 AGL（米）：用户说「80 米高」才填，没说则 null 交给前端问 */
+  flight_altitude_m: number | null;
 }
 
 interface LlmTaskOut {
@@ -83,10 +85,32 @@ export interface ParsedTask {
   priority: string;
   payload_weight: number;
   time_limit: number | null;
-  /** 坐标来源：poi=查地名库；request=LLM 原句给了坐标；caller=前端注入；none=占位 */
+  /** 坐标来源：poi=查地名库；request=LLM 原句给了坐标；caller=用户确认/前端注入；none=占位 */
   positionSource: 'poi' | 'llm' | 'caller' | 'none';
   /** 没拿到真实坐标，位置是 (0,0) 占位 —— 分配代价不可信 */
   coordinateMissing: boolean;
+}
+
+/**
+ * 422 时带回去的「任务点清单」：前端据此弹框，让用户逐点补位置与高度。
+ * 已落地的点也一并返回，前端按下标回传 locations 时才能对齐。
+ */
+export interface ClarifyTaskInfo {
+  /** 在 tasks 里的下标（0 起），locations 按它对齐 */
+  index: number;
+  name: string;
+  place: string | null;
+  /** 命中的 POI 经纬度；没命中为 null（前端用 x/y 自行换算） */
+  lon: number | null;
+  lat: number | null;
+  /** 局部米制坐标 */
+  x: number;
+  y: number;
+  z: number;
+  /** 地名没命中时的候选，供弹框提示「你是想说」 */
+  suggestions: string[];
+  /** 位置是否已确定 */
+  resolved: boolean;
 }
 
 export interface ParseResult {
@@ -114,6 +138,8 @@ export interface ParseResult {
   returnHome: boolean;
   /** 本次解析是否降级成规则兜底（LLM 没吐 emit_plan） */
   degraded: boolean;
+  /** 自然语言里识别到的飞行高度（米）；没说则为 null，前端会弹框问 */
+  altitude: number | null;
   /** execute=true 时附上 Python 分配结果 */
   allocation?: unknown;
 }
@@ -161,7 +187,8 @@ export class NlIntentService {
     options: {
       execute?: boolean;
       algorithm?: string;
-      locations?: { x: number; y: number; z?: number }[];
+      /** 用户在补点弹框里确认过的坐标（局部米制），按下标对应 tasks */
+      locations?: Array<{ x: number; y: number; z?: number; name?: string }>;
     } = {},
   ): Promise<ParseResult> {
     const warnings: string[] = [];
@@ -200,6 +227,19 @@ export class NlIntentService {
     if (args.scenario.time_windows === true) {
       warnings.push('time_windows=true：仅任务级 time_limit 生效，窗口需由任务 time_limit 表达');
     }
+    // 高度：规划器的真高带是 10–120 m，越界不在这里拦（前端会夹），但要让调用方知道
+    const rawAlt = args.scenario.flight_altitude_m;
+    let altitude: number | null = null;
+    if (rawAlt !== null && rawAlt !== undefined) {
+      if (!Number.isFinite(rawAlt) || rawAlt <= 0) {
+        warnings.push(`flight_altitude_m=${rawAlt} 非法，已置 null`);
+      } else {
+        altitude = rawAlt;
+        if (rawAlt < 10 || rawAlt > 120) {
+          warnings.push(`飞行高度 ${rawAlt} m 超出规划真高带 10–120 m，前端会夹到边界`);
+        }
+      }
+    }
 
     // ── 3. 读资源池 ─────────────────────────────────────────
     const [uavs, stations] = await Promise.all([
@@ -215,17 +255,23 @@ export class NlIntentService {
     }
 
     // ── 4. 任务落地：地名 → POI 库 → 坐标 ────────────────────
-    // 坐标只认三种来源：LLM 原句明确给的坐标 > POI 地名库 > 调用方注入的 locations。
-    // 三者都没有 → 直接 422「未识别到真实地名」，不再静默置 (0,0) 造一个假分配。
+    // 坐标来源优先级：① 用户在弹框里确认过的 locations（人给的最可信）
+    //                 ② LLM 原句明确报出的坐标  ③ POI 地名库
+    // 三者都没有 → 422「未识别到真实地名」，把整张任务点清单带回去让前端弹框补点，
+    // 不再静默置 (0,0) 造一个假分配。
     const injected = options.locations ?? [];
     const rawTasks = args.tasks ?? [];
     const poiMap = await this.poiRepo.resolve(rawTasks.map((t) => t.place_name ?? ''));
 
     const tasks: ParsedTask[] = [];
-    const unresolved: Array<{ place: string; suggestions: string[] }> = [];
+    const unresolved: Array<{ index: number; place: string; suggestions: string[] }> = [];
 
-    for (let i = 0; i < rawTasks.length; i += 1) {
-      const t = rawTasks[i];
+    // 行数取两者最大值：弹框里补出来的点可能比 LLM 识别到的任务还多
+    // （「三个点」这种没名没坐标的话，模型给不出任务，全靠用户点图）
+    const total = Math.max(rawTasks.length, injected.length);
+
+    for (let i = 0; i < total; i += 1) {
+      const t: LlmTaskOut = rawTasks[i] ?? { name: '' };
       const fromLlm = t.x !== undefined && t.y !== undefined;
       const key = normPlace(corePlace(t.place_name));
       const poi = key ? (poiMap.get(key) ?? null) : null;
@@ -234,30 +280,27 @@ export class NlIntentService {
       let position: { x: number; y: number; z: number };
       let positionSource: ParsedTask['positionSource'];
 
-      if (fromLlm) {
+      if (caller) {
+        position = { x: caller.x, y: caller.y, z: caller.z ?? 0 };
+        positionSource = 'caller';
+      } else if (fromLlm) {
         position = { x: t.x as number, y: t.y as number, z: t.z ?? 0 };
         positionSource = 'llm';
       } else if (poi) {
         position = { x: poi.x, y: poi.y, z: 0 };
         positionSource = 'poi';
-      } else if (caller) {
-        position = { x: caller.x, y: caller.y, z: caller.z ?? 0 };
-        positionSource = 'caller';
-        if (t.place_name) {
-          warnings.push(
-            `地名「${t.place_name}」未在 POI 库命中，坐标取自调用方注入的 locations[${i}]`,
-          );
-        }
       } else {
         position = { x: 0, y: 0, z: 0 };
         positionSource = 'none';
         unresolved.push({
+          index: i,
           place: (t.place_name || t.name || `任务${i + 1}`).trim(),
           suggestions: [],
         });
       }
 
-      const name = t.name || (t.place_name ?? `任务${i + 1}`);
+      // 用户在弹框里能改名字：给了就以他填的为准，其次是模型归纳的任务名
+      const name = caller?.name || t.name || t.place_name || `任务${i + 1}`;
       tasks.push({
         // id 用**地名**而不是任务名：同一地点叫「大昭寺巡检」还是「大昭寺」
         // 都应该落到同一行，免得每次换措辞就在 tasks 表里多一条
@@ -274,18 +317,31 @@ export class NlIntentService {
       });
     }
 
-    // 有地名没落地 → 补齐候选建议后整单拒绝（不给半个方案）
+    // 有地名没落地 → 补齐候选建议后整单拒绝，并把完整任务点清单交回去给前端弹框
     if (unresolved.length > 0) {
       for (const miss of unresolved) {
         miss.suggestions = await this.poiRepo.suggest(miss.place);
       }
-      throw new PlaceNotFoundError(unresolved);
+      const hintByIndex = new Map(unresolved.map((m) => [m.index, m.suggestions]));
+      throw new PlaceNotFoundError(
+        unresolved,
+        tasks.map((t, index) => ({
+          index,
+          name: t.name,
+          place: t.place,
+          lon: t.poi?.lon ?? null,
+          lat: t.poi?.lat ?? null,
+          x: t.position.x,
+          y: t.position.y,
+          z: t.position.z,
+          suggestions: hintByIndex.get(index) ?? [],
+          resolved: !t.coordinateMissing,
+        })),
+      );
     }
 
-    if (injected.length > tasks.length) {
-      warnings.push(
-        `locations 给了 ${injected.length} 个，但只识别出 ${tasks.length} 个任务，多余的已忽略`,
-      );
+    if (tasks.some((t) => t.positionSource === 'caller' && !t.poi)) {
+      warnings.push('部分任务点的坐标来自弹框里手工确认的位置（没命中地名库），已按该点计算');
     }
 
     if (tasks.length === 0) {
@@ -378,6 +434,7 @@ export class NlIntentService {
       singleCraftTour,
       returnHome,
       degraded: llm.degraded,
+      altitude,
     };
 
     // ── 8. 可选：直接代调 Python ────────────────────────────
@@ -501,6 +558,11 @@ export class NlIntentService {
     if (/(充电|换电|补电)/.test(instruction)) evidence.charging = ['充电/换电'];
     if (/(紧急|加急|最急|优先)/.test(instruction)) evidence.priority_mix = ['紧急/优先'];
 
+    // 高度兜底：规则层只认「80米 / 高度 80 / 100 米高」这类直白写法，其它交给弹框问
+    const altMatch = instruction.match(/(\d+(?:\.\d+)?)\s*(?:米|m(?![a-z])|公尺)/i);
+    const alt = altMatch ? Number(altMatch[1]) : null;
+    if (alt !== null && Number.isFinite(alt) && alt > 0) evidence.flight_altitude_m = [altMatch![0]];
+
     return {
       scenario: {
         // 一架机跑多个点 = 一机多目标巡回；只有一个点 = 一对一
@@ -513,6 +575,7 @@ export class NlIntentService {
         heterogeneous: null,
         charging: evidence.charging ? true : null,
         time_budget_ms: null,
+        flight_altitude_m: alt !== null && alt > 0 ? alt : null,
       },
       tasks: places.map((p) => ({ name: `${p}巡航`, place_name: p })),
       field_evidence: evidence,
@@ -524,9 +587,12 @@ export class LlmError extends Error {}
 export class LlmTimeoutError extends LlmError {}
 export class LlmInvalidOutputError extends LlmError {}
 
-/** 地名查不到 → 422。携带候选，让调用方能提示"你是不是想说…" */
+/** 地名查不到 → 422。携带候选与完整任务点清单，让前端弹框补位置/高度 */
 export class PlaceNotFoundError extends Error {
-  constructor(readonly missing: Array<{ place: string; suggestions: string[] }>) {
+  constructor(
+    readonly missing: Array<{ index: number; place: string; suggestions: string[] }>,
+    readonly tasks: ClarifyTaskInfo[] = [],
+  ) {
     super(`未识别到真实地名: ${missing.map((m) => m.place).join('、')}`);
   }
 }

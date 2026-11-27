@@ -6,16 +6,22 @@ export const ParseRequestDto = z.object({
   /** 用户自然语言指令 */
   instruction: z.string().min(1, 'instruction 不能为空').max(2000),
   /**
-   * 备用坐标（局部米制）。正常情况下任务坐标由「地名 → pois 表」查得，
-   * 这里只给两种场景兜底：① LLM 没识别出地名但前端点了图；② 用户直接给坐标。
-   * 两者都没有时会返回 422「未识别到真实地名」。
+   * 用户确认过的任务点坐标（局部米制，按下标对应 tasks）。
+   *
+   * 正常情况下任务坐标由「地名 → pois 表」查得；这里是**人确认过**的坐标：
+   * 前端弹出「补充任务点」对话框后，用户在地图上点了位或手填经纬度，
+   * 会连同该点的高度（z）一起回传。给了就以它为准，覆盖地名与模型给的坐标。
+   * 都没给时会返回 422「未识别到真实地名」，让前端弹框补点。
    */
   locations: z
     .array(
       z.object({
         x: z.number(),
         y: z.number(),
-        z: z.number().optional(),
+        /** 任务点高度 AGL（米）；前端按 10–120 m 真高带夹过 */
+        z: z.number().min(0).max(1000).optional(),
+        /** 用户给该点起的名字；LLM 没识别出任务时靠它补出任务名 */
+        name: z.string().max(80).optional(),
       }),
     )
     .optional(),

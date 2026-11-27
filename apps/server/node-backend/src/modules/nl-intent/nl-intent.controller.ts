@@ -31,6 +31,8 @@ export class NlIntentController {
             message: '未识别到真实地名',
             unrecognized: err.missing.map((m) => m.place),
             suggestions: err.missing,
+            // 完整任务点清单（含已落地的点）：前端弹框按 index 逐点补位置与高度
+            tasks: err.tasks,
           },
           422,
         );

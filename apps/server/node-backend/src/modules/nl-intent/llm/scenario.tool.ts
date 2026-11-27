@@ -57,6 +57,11 @@ async function buildEmitPlanTool(): Promise<Tool> {
           time_budget_ms: Type.Union([Type.Number(), Type.Null()], {
             description: '求解时间预算毫秒，如"1秒内"=1000；未提则 null',
           }),
+          flight_altitude_m: Type.Union([Type.Number(), Type.Null()], {
+            description:
+              '飞行高度（米，相对地面）。用户说"80米高/高度100米/飞50米"才填；' +
+              '只说"低空/高空/尽量低"这类说不清具体数值的一律 null，由前端弹框问用户',
+          }),
         },
         { description: '场景描述符，service 层据此推导分配算法与充电策略' },
       ),
