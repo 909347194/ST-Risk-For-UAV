@@ -131,11 +131,6 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     speed: 12,
     searchMargin: 150,
     taskId: 'task-01',
-    /**
-     * 高度是否已经由用户明确给过（句子里说了「80 米」或在弹框里确认过）。
-     * false 时遇到没说高度的指令会弹框问一次，问过就不再打扰。
-     */
-    altitudeLocked: false,
   });
 
   const plan = ref<PlanResult | null>(null);
@@ -597,7 +592,6 @@ export const useMissionStore = defineStore('workspace-mission', () => {
 
     parseResult.value = parsed;
     draft.flightAltitude = alt;
-    draft.altitudeLocked = true;
     closeClarify();
     clarify.submitting = false;
     busy.value = '';
@@ -633,7 +627,6 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         allocationAlgorithm: draft.allocationAlgorithm,
         speed: draft.speed,
         searchMargin: draft.searchMargin,
-        altitudeLocked: draft.altitudeLocked,
       },
       lastPlan: plan.value
         ? {
@@ -918,7 +911,9 @@ export const useMissionStore = defineStore('workspace-mission', () => {
 
   /**
    * 解析结果分流：位置/高度缺了先弹框问，齐了直接执行。
-   * 高度只在「用户没说过、也没确认过」时问一次，确认后 altitudeLocked 记住不再打扰。
+   * 高度按「这一句有没有说」判断，不说就每次问——句子里没给高度就是没识别到，
+   * 不能用上一轮确认过的值默默顶替（否则用户看到的就是「派任务直接跑掉，没弹框」）。
+   * 弹框里的高度会预填上次用的值，改都不改直接确认也只要一次点击。
    */
   async function handleParsed(text: string, parsed: ParseResult) {
     const session = useSessionStore();
@@ -927,7 +922,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     const rows = rowsFromParse(parsed, alt);
 
     const missingPos = rows.some((row) => row.lon === null || row.lat === null);
-    const missingAlt = recognized === null && !draft.altitudeLocked;
+    const missingAlt = recognized === null;
     const noTask = parsed.tasks.length === 0;
 
     if (missingPos || missingAlt || noTask) {
@@ -939,7 +934,9 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         rows,
         reason: noTask
           ? '这句话里没说清要去哪，请在地图上点出任务点'
-          : `没识别到${missing.join('和')}`,
+          : missingPos
+            ? `没识别到${missing.join('和')}`
+            : `这句话里没说飞行高度，确认一下每个任务点的真高（默认 ${alt} m）`,
         parsed,
       });
       const list = rows
@@ -949,16 +946,15 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         'assistant',
         noTask
           ? '这句话里没有可落地的任务点：请在弹框里点出位置、填好高度，我再继续。'
-          : `识别到 ${rows.length} 个任务点：${list}。缺${missing.join('和')}，请在弹框里确认后执行。`,
+          : missingPos
+            ? `识别到 ${rows.length} 个任务点：${list}。还缺${missing.join('和')}，请在弹框里确认后执行。`
+            : `识别到 ${rows.length} 个任务点：${list}。请确认每个点的飞行高度（已预填 ${alt} m，可直接确认）。`,
         'info',
       );
       return;
     }
 
-    if (recognized !== null) {
-      draft.altitudeLocked = true;
-      draft.flightAltitude = alt;
-    }
+    draft.flightAltitude = alt;
     await dispatchFlow(text, parsed, alt);
   }
 
@@ -1260,7 +1256,6 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       if (savedDraft.allocationAlgorithm) draft.allocationAlgorithm = savedDraft.allocationAlgorithm;
       if (savedDraft.speed) draft.speed = savedDraft.speed;
       if (savedDraft.searchMargin) draft.searchMargin = savedDraft.searchMargin;
-      if (typeof savedDraft.altitudeLocked === 'boolean') draft.altitudeLocked = savedDraft.altitudeLocked;
     }
     const savedPlan = state.lastPlan as Record<string, unknown> | null;
     if (savedPlan) {
