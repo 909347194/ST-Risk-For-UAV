@@ -121,6 +121,8 @@ export interface ParsedTask {
   id: string;
   name: string;
   place: string | null;
+  /** 这个点由第几架机负责（1 起）；没说则为 null */
+  craft?: number | null;
   poi: PoiHit | null;
   position: { x: number; y: number; z: number };
   priority: string;
@@ -128,6 +130,23 @@ export interface ParsedTask {
   time_limit: number | null;
   positionSource: string;
   coordinateMissing: boolean;
+}
+
+/** 一架机的编队任务：后端按「哪架飞哪些点」锁定好的结果 */
+export interface CraftAssignment {
+  /** 架号，1 起 */
+  index: number;
+  uavId: string;
+  /** tour=依次飞多点；single=只去一个点 */
+  mode: 'tour' | 'single';
+  returnHome: boolean;
+  tasks: Array<{
+    id: string;
+    name: string;
+    place: string | null;
+    position: { x: number; y: number; z: number };
+    cost: number;
+  }>;
 }
 
 export interface AllocateRequestPayload {
@@ -164,6 +183,12 @@ export interface ParseResult {
   warnings: string[];
   /** 句子里提到的机数（"一架"→1）；没说为 null */
   uavCount?: number | null;
+  /** 本次实际派出的机数（后端已按点名数量裁过 request.uavs） */
+  fleetSize?: number;
+  /** 用户点名「哪架飞哪些点」时的精确指派；非空表示别让分配器重新分车 */
+  crafts?: CraftAssignment[];
+  /** crafts 覆盖了全部任务（可以按锁定结果直接执行） */
+  preciseAssignment?: boolean;
   /** 一架机依次飞完所有点（单机多点巡回），不要丢给分配器分车 */
   singleCraftTour?: boolean;
   /** 巡回末尾是否补返航段 */

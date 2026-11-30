@@ -20,6 +20,15 @@ import {
 } from './repositories/resource.repo';
 import { PoiRepo, corePlace, normPlace, type PoiHit } from './repositories/poi.repo';
 import { TaskRepo } from './repositories/task.repo';
+import {
+  normalizeCraft,
+  pairCost,
+  pickFleet,
+  splitCraftsByText,
+  uavCountInText,
+} from './craft-plan';
+
+export { uavCountInText } from './craft-plan';
 
 // ── LLM 工具输出形状（emit_plan 的 arguments）──────────────────
 
@@ -41,6 +50,8 @@ interface LlmTaskOut {
   name: string;
   /** 用户嘴里说的地名（"色拉寺""八廓街"），坐标只能由它查库得到 */
   place_name?: string;
+  /** 这个点由第几架机负责（1 起）；用户没说谁飞哪个点则为空 */
+  craft?: number | null;
   priority?: 'low' | 'medium' | 'high' | 'urgent';
   payload_weight_kg?: number;
   time_limit_sec?: number;
@@ -51,6 +62,8 @@ interface LlmTaskOut {
 
 interface EmitPlanArgs {
   scenario: ScenarioOut;
+  /** 用户点名的机数（"两架"→2）；没说为 null */
+  uav_count?: number | null;
   tasks: LlmTaskOut[];
   field_evidence?: Record<string, string[]>;
   unsupported_reason?: string;
@@ -79,6 +92,8 @@ export interface ParsedTask {
   name: string;
   /** 用户说的地名（LLM 原样），没提到则为 null */
   place: string | null;
+  /** 这个点由第几架机负责（1 起）；用户没说则为 null */
+  craft: number | null;
   /** 命中 POI 库的结果；没命中（或用户直接给了坐标）为 null */
   poi: PoiHit | null;
   position: { x: number; y: number; z: number };
@@ -89,6 +104,25 @@ export interface ParsedTask {
   positionSource: 'poi' | 'llm' | 'caller' | 'none';
   /** 没拿到真实坐标，位置是 (0,0) 占位 —— 分配代价不可信 */
   coordinateMissing: boolean;
+}
+
+/** 一架机的编队任务：用户点名「这架飞这几个点」时的锁定结果 */
+export interface CraftAssignment {
+  /** 架号，1 起，对应原文里的「第一架/另一架」 */
+  index: number;
+  uavId: string;
+  /** tour=依次飞多点；single=只去一个点 */
+  mode: 'tour' | 'single';
+  /** 飞完最后一点是否返航 */
+  returnHome: boolean;
+  tasks: Array<{
+    id: string;
+    name: string;
+    place: string | null;
+    position: { x: number; y: number; z: number };
+    /** 锁定指派下这架的代价（距离 × 优先级权重），与分配器口径一致 */
+    cost: number;
+  }>;
 }
 
 /**
@@ -129,6 +163,15 @@ export interface ParseResult {
   warnings: string[];
   /** 自然语言里提到的机数（"一架"→1）；没说则为 null */
   uavCount: number | null;
+  /** 本次实际参与的机数（已按点名数量裁剪；没说机数时为库中 idle 全量） */
+  fleetSize: number;
+  /**
+   * 用户点名「哪架飞哪些点」时的精确指派，按架号升序。
+   * 非空即表示**不要把这批任务交给分配器重新分车**。
+   */
+  crafts: CraftAssignment[];
+  /** 每个任务都归到了某一架（crafts 覆盖全部任务） */
+  preciseAssignment: boolean;
   /**
    * 单机多目标巡回：一句话里说「一架 / 同一架」且给了 ≥2 个任务点。
    * 这种场景不该丢给分配器分车（会被拆成 2~N 架），而应由一架机依次飞完。
@@ -150,24 +193,11 @@ const ALGORITHM_BY_MODE: Record<string, string> = {
   multi: 'cw',
 };
 
-const CN_DIGIT: Record<string, number> = {
-  零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
-};
-
-/** 中文数字（1–99）或阿拉伯数字 → number；解析不出返回 null */
-function parseCount(raw: string): number | null {
-  if (/^\d+$/.test(raw)) return Number(raw);
-  if (raw === '十') return 10;
-  const m = raw.match(/^([一二两三四五六七八九])?十([一二三四五六七八九])?$/);
-  if (m) return (m[1] ? CN_DIGIT[m[1]] : 1) * 10 + (m[2] ? CN_DIGIT[m[2]] : 0);
-  if (raw.length === 1 && raw in CN_DIGIT) return CN_DIGIT[raw];
-  return null;
-}
-
-/** 从自然语言里抠「N 架 / N 台」的机数，用于和库里 idle 机数对账 */
-export function uavCountInText(text: string): number | null {
-  const m = text.match(/(\d+|[零一二两三四五六七八九十]{1,3})\s*(?:架|台)/);
-  return m ? parseCount(m[1]) : null;
+/** 模型给的机数兜底归一：只接受 ≥1 的整数，其余当没说 */
+function normalizeCount(raw: unknown): number | null {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+  if (!Number.isInteger(raw) || raw < 1) return null;
+  return raw;
 }
 
 @Injectable()
@@ -249,7 +279,6 @@ export class NlIntentService {
     if (uavs.length === 0) {
       warnings.push('数据库中无 idle 状态的无人机，request.uavs 为空（Python 会返回 422）');
     }
-    const mentionedCount = uavCountInText(instruction);
     if (args.scenario.charging === true && stations.length === 0) {
       warnings.push('自然语言提到充电/换电，但库中无充电站，已按 stations 为空处理');
     }
@@ -307,6 +336,7 @@ export class NlIntentService {
         id: taskIdFor(t.place_name || name, position),
         name,
         place: t.place_name ?? null,
+        craft: normalizeCraft(t.craft),
         poi,
         position,
         priority: t.priority ?? 'medium',
@@ -348,21 +378,122 @@ export class NlIntentService {
       warnings.push('未从自然语言识别到任务，request.tasks 为空（Python 会返回 422）');
     }
 
-    // ── 4.5 单机巡回判定 ────────────────────────────────────
-    // 「只派一架无人机巡航 A、B、C」的语义是**一架机依次飞完三个点**，
-    // 不能当三个独立任务丢给分配器 —— 那会被 CW/匈牙利拆成多架。
-    const mentioned = uavCountInText(instruction);
-    const singleCraftTour = tasks.length >= 2 && mentioned === 1;
+    // ── 4.5 机数与架次：只派点名的 N 架，能对上「哪架飞哪些点」就锁定 ──
+    // 用户一句话常同时给机数和分组：
+    //   「派两架，一架依次巡航 A、B、C，另一架飞到 D」
+    // 旧行为把库里所有 idle 机都塞给分配器，CW 就按 4 架分车。现在：
+    //   ① 机数取点名值，request.uavs 只留 N 架（离各自任务最近的那几架）；
+    //   ② 每个点带 craft 号时按架分组锁定 uav → 任务，不再交给分车算法。
+    const mentioned = normalizeCount(args.uav_count) ?? uavCountInText(instruction);
+
+    // 模型没填 craft 时，用「第 N 架 / 另一架 / 剩下的」这类标记按地名位置兜底分组
+    let craftOf = tasks.map((t) => t.craft);
+    if (craftOf.every((c) => c === null)) {
+      const places = tasks.map((t) => t.place ?? '');
+      const ruled = places.every((p) => p.length > 0)
+        ? splitCraftsByText(instruction, places)
+        : null;
+      if (ruled) craftOf = ruled;
+    }
+
+    const grouped = new Map<number, number[]>();
+    craftOf.forEach((craft, i) => {
+      if (craft === null) return;
+      const list = grouped.get(craft) ?? [];
+      list.push(i);
+      grouped.set(craft, list);
+    });
+    // 每个点都说清了归哪一架才算「精确指派」；有一个没归就退回分配器分车
+    const allGrouped = tasks.length > 0 && craftOf.every((c) => c !== null);
+
+    let fleetSize = mentioned ?? (allGrouped ? grouped.size : uavs.length);
+    if (grouped.size > fleetSize) {
+      warnings.push(`分组里出现第 ${grouped.size} 架，比点名的 ${fleetSize} 架多 —— 按 ${grouped.size} 架派出`);
+      fleetSize = grouped.size;
+    }
+    if (fleetSize > uavs.length) {
+      if (uavs.length > 0) {
+        warnings.push(
+          `需要 ${fleetSize} 架，但库中 idle 无人机只有 ${uavs.length} 架 —— 已按 ${uavs.length} 架派`,
+        );
+      }
+      fleetSize = uavs.length;
+    }
+    if (mentioned !== null && mentioned < uavs.length) {
+      warnings.push(
+        `按你点名的 ${mentioned} 架执行：库中 ${uavs.length} 架 idle，其余 ${uavs.length - mentioned} 架不参与本次任务`,
+      );
+    }
+
+    // 锚点：分组的用该架第一个点挑最近的机；没分组就用全部任务的重心
+    const centroid =
+      tasks.length > 0
+        ? {
+            x: tasks.reduce((s, t) => s + t.position.x, 0) / tasks.length,
+            y: tasks.reduce((s, t) => s + t.position.y, 0) / tasks.length,
+          }
+        : { x: 0, y: 0 };
+    const slots = allGrouped
+      ? [...grouped.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([craft, idxs]) => ({ craft, anchor: tasks[idxs[0]].position }))
+      : [];
+    const { picked, byCraft } = pickFleet(uavs, fleetSize, slots, centroid);
+
+    const crafts: CraftAssignment[] = [];
+    const usedUavIds = new Set<string>();
+    if (allGrouped) {
+      for (const [craft, idxs] of [...grouped.entries()].sort((a, b) => a[0] - b[0])) {
+        // 架号 → 机：优先用挑好的那架；机不够时再找一架还没被占的，绝不把两架的任务塞给同一架
+        let uav = byCraft.get(craft);
+        if (!uav || usedUavIds.has(uav.id)) {
+          uav = picked.find((u) => !usedUavIds.has(u.id));
+        }
+        if (!uav) {
+          warnings.push(`第 ${craft} 架没有可用无人机，该组任务未指派`);
+          continue;
+        }
+        usedUavIds.add(uav.id);
+        const items = idxs.map((i) => tasks[i]);
+        crafts.push({
+          index: craft,
+          uavId: uav.id,
+          mode: items.length >= 2 ? 'tour' : 'single',
+          returnHome: args.scenario.return_mode !== 'open',
+          tasks: items.map((t) => ({
+            id: t.id,
+            name: t.name,
+            place: t.place,
+            position: t.position,
+            cost: pairCost(uav, t),
+          })),
+        });
+      }
+    }
+    // 只有「每个点都落到了某一架」才算锁定成功，否则退回分配器（不能让任务凭空消失）
+    const assignedCount = crafts.reduce((n, c) => n + c.tasks.length, 0);
+    const preciseAssignment = allGrouped && assignedCount === tasks.length;
+    if (!preciseAssignment) crafts.length = 0;
+
+    // 单机巡回（兼容旧字段）：只派 1 架且多点
+    const singleCraftTour = fleetSize === 1 && tasks.length >= 2;
     const returnHome = singleCraftTour && args.scenario.return_mode !== 'open';
     if (singleCraftTour) {
       warnings.push(
         `按单机多点巡回处理：1 架无人机依次飞 ${tasks.length} 个点` +
           `${returnHome ? '，末尾自动补返航段' : '，不返航'}（不再按多机分车）`,
       );
-    } else if (mentioned !== null && mentioned !== uavs.length) {
+    } else if (crafts.length >= 2) {
       warnings.push(
-        `自然语言提到 ${mentioned} 架，但库中 idle 无人机 ${uavs.length} 架 —— 实际按 ${uavs.length} 架分配`,
+        `按你的指派分成 ${crafts.length} 架：` +
+          crafts.map((c) => `${c.uavId} → ${c.tasks.map((t) => t.name).join('、')}`).join('；') +
+          '（锁定到机，不再交给分车算法）',
       );
+    } else if (mentioned !== null && mentioned > 1 && !preciseAssignment && tasks.length > 0) {
+      warnings.push(`点名 ${mentioned} 架但没说每个点归谁，已按 ${fleetSize} 架交给分配器分车`);
+    }
+    if (preciseAssignment && crafts.length < fleetSize) {
+      warnings.push(`${fleetSize - crafts.length} 架没有分到任务（你只安排了其中 ${crafts.length} 架）`);
     }
 
     // 写回 tasks 表：任务点变成可追溯的主数据，allocation_items.task_id 不再悬空
@@ -395,10 +526,10 @@ export class NlIntentService {
     }
     const params = this.pickParams(algorithm);
 
-    // ── 6. 组装 Python 报文 ─────────────────────────────────
+    // ── 6. 组装 Python 报文（uavs 只放本次实际派出的 N 架）────────
     const energyStrategy = args.scenario.charging === true ? 'auto' : 'none';
     const request: AllocateRequestOut = {
-      uavs,
+      uavs: picked,
       tasks: tasks.map(({ id, position, priority, payload_weight, time_limit }) => ({
         id,
         position,
@@ -418,6 +549,16 @@ export class NlIntentService {
     for (const [k, v] of Object.entries(args.scenario)) {
       if (v !== null) fields[k] = { value: v, evidence: evidence[k] ?? [] };
     }
+    // 机数与架次分组是 service 层算出来的，同样要给前端「凭什么这么派」的依据
+    if (mentioned !== null) {
+      fields.uav_count = { value: mentioned, evidence: evidence.uav_count ?? [] };
+    }
+    if (preciseAssignment) {
+      fields.crafts = {
+        value: crafts.map((c) => `${c.uavId} → ${c.tasks.map((t) => t.name).join(' → ')}`),
+        evidence: evidence.craft ?? [],
+      };
+    }
 
     const desc = this.piFactory.describe();
     const result: ParseResult = {
@@ -431,6 +572,9 @@ export class NlIntentService {
       unsupportedReason,
       warnings,
       uavCount: mentioned,
+      fleetSize,
+      crafts,
+      preciseAssignment,
       singleCraftTour,
       returnHome,
       degraded: llm.degraded,
@@ -438,13 +582,25 @@ export class NlIntentService {
     };
 
     // ── 8. 可选：直接代调 Python ────────────────────────────
+    // 已锁定到机（或单机巡回）时不调分配器：分车算法会重新分，把用户的指派打散。
+    const tourMode = singleCraftTour || crafts.some((c) => c.mode === 'tour');
     if (options.execute) {
-      if (singleCraftTour) {
+      if (tourMode) {
         warnings.push(
-          '单机巡回不调分配器（会被拆成多架）：航线请走 /airspace/plan-route，一次规划完所有停靠点',
+          '按架锁定的任务不调分配器（会被重新分车）：航线请走 /airspace/plan-route，每架一条',
         );
-      } else if (uavs.length === 0 || tasks.length === 0) {
+      } else if (picked.length === 0 || tasks.length === 0) {
         warnings.push('execute 已跳过：uavs 或 tasks 为空，Python 会直接 422');
+      } else if (preciseAssignment) {
+        // 用户点名了「哪架飞哪些点」：直接按锁定结果回，不再让分配器换机
+        result.allocation = {
+          allocations: crafts.flatMap((c) =>
+            c.tasks.map((t) => ({ uav_id: c.uavId, task_id: t.id, estimated_cost: t.cost })),
+          ),
+          unassigned_tasks: [],
+          algorithm_used: 'locked',
+        };
+        warnings.push('已按你的指派锁定 uav → 任务，本次没有调用分车算法');
       } else {
         result.allocation = await this.pythonClient.allocateTasks(
           request as unknown as Record<string, unknown>,
@@ -578,6 +734,7 @@ export class NlIntentService {
         flight_altitude_m: alt !== null && alt > 0 ? alt : null,
       },
       tasks: places.map((p) => ({ name: `${p}巡航`, place_name: p })),
+      uav_count: uavCountInText(instruction),
       field_evidence: evidence,
     };
   }

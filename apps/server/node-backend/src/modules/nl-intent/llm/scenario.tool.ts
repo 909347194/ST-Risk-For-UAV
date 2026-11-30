@@ -66,6 +66,13 @@ async function buildEmitPlanTool(): Promise<Tool> {
         { description: '场景描述符，service 层据此推导分配算法与充电策略' },
       ),
 
+      /** 用户点名的机数（「两架」→2）。没说则省略 —— 不能默认填 1 或库里机数 */
+      uav_count: Type.Union([Type.Number(), Type.Null()], {
+        description:
+          '用户明确点名的无人机数量（「派两架」=2，「三架飞机待命」=3）。' +
+          '没说数量填 null，不要按任务数猜。',
+      }),
+
       tasks: Type.Array(
         Type.Object({
           name: Type.String({ description: '任务简述，如"色拉寺巡检"/"配送点3"' }),
@@ -74,6 +81,13 @@ async function buildEmitPlanTool(): Promise<Tool> {
               description:
                 '用户口中提到的**真实地名**原词，如"色拉寺""八廓街""拉萨火车站"。' +
                 '坐标由后端查 POI 库得到；用户没提地名就不要填，也不要编坐标。',
+            }),
+          ),
+          craft: Type.Optional(
+            Type.Number({
+              description:
+                '这个点由第几架无人机负责（1 起）。用户说了「一架…另一架…」「第一架/第二架」' +
+                '「剩下的那架」时必须填；用户只说「派两架去这些点」没说谁去哪，则省略。',
             }),
           ),
           priority: Type.Optional(

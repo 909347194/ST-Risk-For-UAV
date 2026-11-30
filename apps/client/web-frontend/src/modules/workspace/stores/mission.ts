@@ -520,6 +520,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         id: base?.id ?? `manual-${Date.now().toString(36)}-${i}`,
         name: loc.name || base?.name || `任务${i + 1}`,
         place: base?.place ?? null,
+        craft: base?.craft ?? null,
         poi: null,
         position: { x: loc.x, y: loc.y, z: loc.z },
         priority: base?.priority ?? 'medium',
@@ -958,11 +959,14 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     await dispatchFlow(text, parsed, alt);
   }
 
-  /** 走哪条流：单机巡回 > 任务分配 > 航线规划 */
+  /** 走哪条流：多机编队 > 单机巡回 > 任务分配 > 航线规划 */
   async function dispatchFlow(text: string, parsed: ParseResult, alt: number) {
     const wantsAllocation =
       /(分配|派|调度|几架|架次|运力)/.test(text) && !/(航线|规划|航迹)/.test(text);
-    if (parsed.singleCraftTour) await tourFlow(text, parsed, alt);
+    const crafts = parsed.crafts ?? [];
+    if (crafts.some((c) => c.tasks.length >= 2)) await fleetFlow(text, parsed, alt);
+    else if (crafts.length > 0) await allocationFlow(text, parsed, alt);
+    else if (parsed.singleCraftTour) await tourFlow(text, parsed, alt);
     else if (wantsAllocation) await allocationFlow(text, parsed, alt);
     else await planFlow(text, parsed, alt);
   }
@@ -1181,6 +1185,142 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     }
   }
 
+  /**
+   * 多机编队：后端已按「哪架飞哪些点」锁定，这里逐架规划一条航线。
+   * 与单机巡回的区别：同时有多架在飞，不能合成一条航线，也不能交给分配器换机。
+   */
+  async function fleetFlow(text: string, parsed: ParseResult, altOverride?: number) {
+    const session = useSessionStore();
+    const fleet = useFleetStore();
+    const crafts = parsed.crafts ?? [];
+    const usable = usableTasks(parsed);
+    if (crafts.length === 0 || usable.length === 0) throw new Error('没识别到可执行的编队任务点');
+    if (!fleet.model) throw new Error('空域模型未加载');
+
+    const byTaskId = new Map(usable.map((u) => [u.task.id, u]));
+    const alt = clampAlt(altOverride ?? altitudeFromText(text) ?? draft.flightAltitude);
+
+    busy.value = 'plan';
+    const created: MissionTask[] = [];
+    const lines: string[] = [];
+    const boxes: Array<{ lon: number; lat: number }> = [];
+    let sumDistance = 0;
+    let sumDuration = 0;
+    let sumWaypoints = 0;
+
+    try {
+      for (const craft of crafts) {
+        const items = craft.tasks
+          .map((t) => byTaskId.get(t.id))
+          .filter((v): v is { task: ParsedTask; lon: number; lat: number } => Boolean(v));
+        if (items.length === 0) continue;
+
+        const stops = items.map(({ task, lon, lat }) => ({
+          name: (task.place || task.name || '停靠点').split(/\s+/)[0],
+          lon,
+          lat,
+          x: task.position.x,
+          y: task.position.y,
+          alt: clampAlt(task.position.z || alt),
+        }));
+        const cruiseAlt = Math.max(...stops.map((s) => s.alt));
+        const assigneeId = craft.uavId || fleet.selectedUavId || fleet.uavs[0]?.id || 'uav-01';
+        const start = uavLonLat(assigneeId) ?? preferredStartLonLat() ?? { ...DEFAULT_START };
+        const returnHome = craft.returnHome !== false;
+
+        const result = await nodeApi.planRoute({
+          modelId: fleet.modelId,
+          uavId: assigneeId,
+          taskId: `fleet-${Date.now().toString(36)}-${craft.index}`,
+          start: { ...start, alt: cruiseAlt },
+          stops: stops.map((s) => ({ lon: s.lon, lat: s.lat, alt: s.alt })),
+          returnToStart: returnHome,
+          flightAltitude: cruiseAlt,
+          searchMargin: draft.searchMargin,
+          algorithm: draft.algorithm,
+          speed: fleet.uavs.find((u) => u.id === assigneeId)?.speed || draft.speed,
+        });
+
+        const route = toMissionRoute(result, stops);
+        const task = addTask({
+          title: `${assigneeId}：${summarizeTour(items.map((u) => u.task), text)}`,
+          kind: 'route',
+          instruction: text,
+          start: { ...start },
+          goal: { lon: stops[stops.length - 1].lon, lat: stops[stops.length - 1].lat },
+          alt: cruiseAlt,
+          uavId: assigneeId,
+          algorithm: draft.algorithm,
+          plan: null,
+          route,
+          assignee: assigneeId,
+          status: 'ready',
+        });
+        created.push(task);
+        boxes.push(...stops.map((s) => ({ lon: s.lon, lat: s.lat })));
+        sumDistance += route.totalDistance;
+        sumDuration += route.estimatedTime;
+        sumWaypoints += route.waypointCount;
+
+        const chain = `${stops.map((s, i) => `${i + 1}.${s.name}(${s.alt}m)`).join(' → ')}${
+          route.returnHome ? ' → 返航' : ''
+        }`;
+        lines.push(
+          `${lines.length + 1}. ${assigneeId}：${chain}｜${fmtDistance(route.totalDistance)} · ${fmtDuration(route.estimatedTime)} · ${route.waypointCount} 航点`,
+        );
+      }
+
+      if (created.length === 0) throw new Error('编队里没有可规划的航段');
+
+      // 编队占满整张图：清掉上一轮的分配点与单条航线，避免「已分配 N 条」误导
+      taskPoints.value = [];
+      allocation.value = null;
+      plan.value = null;
+      activeTaskId.value = created[0].id;
+      routeVersion.value += 1;
+      draft.start = { ...created[0].start };
+      draft.goal = { ...created[0].goal };
+      draft.flightAltitude = Math.max(...created.map((t) => t.alt));
+
+      const lons = boxes.map((b) => b.lon);
+      const lats = boxes.map((b) => b.lat);
+      focus.value = {
+        lon: (Math.min(...lons) + Math.max(...lons)) / 2,
+        lat: (Math.min(...lats) + Math.max(...lats)) / 2,
+        alt: Math.max(1400, sumDistance * 0.8),
+        ts: Date.now(),
+      };
+
+      setLastAction('航线规划', 'ok', `${created.length} 架编队 · ${fmtDistance(sumDistance)}`);
+      await session.log({
+        action: '航线规划',
+        status: 'ok',
+        detail: `${created.length} 架编队 · ${fmtDistance(sumDistance)}`,
+      });
+      await persist();
+
+      const warnings = parsed.warnings.length > 0 ? `\n提示：${parsed.warnings.join('；')}` : '';
+      session.pushMessage(
+        'assistant',
+        `【${created.length} 架编队】已按你的指派分头执行：\n${lines.join('\n')}\n合计 ${fmtDistance(sumDistance)} · 预计 ${fmtDuration(sumDuration)} · ${sumWaypoints} 航点。左侧任务栏每架一条，点开看各自航线。${warnings}`,
+        'plan',
+        {
+          distance: sumDistance,
+          duration: sumDuration,
+          waypoints: sumWaypoints,
+          algorithm: draft.algorithm,
+        },
+      );
+    } catch (err) {
+      const message = errorText(err);
+      setLastAction('航线规划', 'fail', message);
+      await session.log({ action: '航线规划', status: 'fail', detail: message });
+      throw new Error(message);
+    } finally {
+      busy.value = '';
+    }
+  }
+
   async function allocationFlow(text: string, parsed: ParseResult, altOverride?: number) {
     const session = useSessionStore();
     const fleet = useFleetStore();
@@ -1203,13 +1343,35 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     const explicitAlgorithm = /(匈牙利|拍卖|蚁群|差分|hungarian|auction|\bcw\b|\bde\b)/i.test(text);
     const algorithm = explicitAlgorithm ? parsed.request.algorithm : draft.allocationAlgorithm;
 
-    const result = await runAllocation({
-      uavs: parsed.request.uavs as unknown as Uav[],
-      tasks: parsed.request.tasks,
-      algorithm,
-      stations: parsed.request.stations,
-      energy_strategy: parsed.request.energy_strategy,
-    });
+    // 用户点名了「哪架飞哪些点」：直接按后端的锁定结果记账，不再让分配器换机
+    const locked = parsed.crafts && parsed.crafts.length > 0 ? parsed.crafts : null;
+    const result: AllocationResult = locked
+      ? {
+          allocations: locked.flatMap((c) =>
+            c.tasks.map((t) => ({ uav_id: c.uavId, task_id: t.id, estimated_cost: t.cost })),
+          ),
+          unassigned_tasks: [],
+          algorithm_used: 'locked',
+          recharge_plans: [],
+        }
+      : await runAllocation({
+          uavs: parsed.request.uavs as unknown as Uav[],
+          tasks: parsed.request.tasks,
+          algorithm,
+          stations: parsed.request.stations,
+          energy_strategy: parsed.request.energy_strategy,
+        });
+
+    if (locked) {
+      allocation.value = result;
+      setLastAction('任务分配', 'ok', `按指派锁定 ${result.allocations.length} 条`);
+      await session.log({
+        action: '任务分配',
+        status: 'ok',
+        detail: `按指派锁定 ${result.allocations.length} 条（${locked.length} 架）`,
+      });
+      await persist();
+    }
 
     // 每个识别到的任务都进左侧任务栏；点它才显示对应无人机到该点的航线
     const created: MissionTask[] = usable.map(({ task, lon, lat }) => {
@@ -1231,11 +1393,15 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       });
     });
 
-    const lines = result.allocations.map((a) => `${a.uav_id} → ${a.task_id}（代价 ${a.estimated_cost.toFixed(0)}）`);
+    const taskName = new Map(usable.map(({ task }) => [task.id, task.name]));
+    const lines = result.allocations.map(
+      (a) => `${a.uav_id} → ${taskName.get(a.task_id) ?? a.task_id}（代价 ${a.estimated_cost.toFixed(0)}）`,
+    );
     const unassigned = result.unassigned_tasks.length > 0 ? `\n未分配：${result.unassigned_tasks.join('、')}` : '';
+    const algoText = result.algorithm_used === 'locked' ? '按你的指派锁定（不重新分车）' : result.algorithm_used;
     session.pushMessage(
       'assistant',
-      `识别到 ${usable.length} 个任务（${usable.map(({ task }) => `${task.name}/${PRIORITY_TEXT[task.priority] ?? task.priority}`).join('、')}），算法 ${result.algorithm_used}。\n${lines.join('\n')}${unassigned}\n已加入左侧任务栏，点任意一条即可查看该任务的航线。`,
+      `识别到 ${usable.length} 个任务（${usable.map(({ task }) => `${task.name}/${PRIORITY_TEXT[task.priority] ?? task.priority}`).join('、')}），${algoText}。\n${lines.join('\n')}${unassigned}\n已加入左侧任务栏，点任意一条即可查看该任务的航线。`,
       'allocate',
       { allocations: result.allocations.length, unassigned: result.unassigned_tasks.length, algorithm: result.algorithm_used },
     );

@@ -23,6 +23,19 @@ export const NL_INTENT_SYSTEM_PROMPT = `你是一个无人机任务分配场景�
    - "500ms" → 500；"半秒" → 500
    - "10分钟内" → time_limit_sec = 600
    - "80米高/高度100米/飞50米/一百米" → flight_altitude_m = 80 / 100 / 50 / 100（单位一律米）
+4.5 机数与架次（**最容易错的一项，必须逐句看**）：
+   - uav_count 只填用户**点名的总机数**：「派两架/2架无人机」→ 2；「三架待命」→ 3；
+     「派一架」→ 1。句子里没点名数量就 null，**绝不按任务点个数去猜**。
+   - 每个 task 的 craft 填「这个点由第几架去」，从 1 起：
+     * 「一架依次去 A、B、C，另一架去 D」→ A/B/C 都是 craft=1，D 是 craft=2，uav_count=2；
+     * 「第一架去 A，第二架去 B」→ craft 分别是 1、2；
+     * 「1号机去 A，2号机去 B」→ craft 分别是 1、2；
+     * 「剩下的那架去 C」→ 接着上一架的序号继续编；
+     * 用户只说「派两架无人机去 A、B、C、D」，没说谁去哪 → **所有 craft 都省略**，
+       让分配器自己分车。
+   - 同一架机的多个点，tasks 数组里要按用户说的**先后顺序**排列（后端据此连成一条巡回航线）。
+   - uav_count=1 且多个点时，所有任务的 craft 填 1。
+   - 不要因为「一架」「另一架」这类字样就把同一个架次拆成多个 craft。
 5. 字段判定依据（命中短语才填非 null 值）：
 
 | 字段 | 填 "single" 的说法 | 填 "multi" 的说法 |
@@ -53,23 +66,37 @@ export const NL_INTENT_SYSTEM_PROMPT = `你是一个无人机任务分配场景�
 → emit_plan:
   scenario: { access_mode:"multi", return_mode:"depot", heterogeneous:true, time_budget_ms:1000,
               cooperative:false, has_dependencies:false, time_windows:false, priority_mix:null, charging:null }
-  tasks: 8 个对象，name 形如"巡检点1"…"巡检点8"
+  uav_count: 3
+  tasks: 8 个对象，name 形如"巡检点1"…"巡检点8"，**都不填 craft**（没说谁去哪）
   field_evidence: { access_mode:["8个巡检点","3架无人机"], return_mode:["回基地"], heterogeneous:["机型不一样"], time_budget_ms:["1秒内"] }
+
+用户："派两架无人机，一架无人机依次巡航大昭寺、八廓街、罗布林卡，另一架无人机飞到仙足岛"
+→ emit_plan:
+  scenario: { access_mode:"multi", cooperative:false, has_dependencies:false }
+  uav_count: 2
+  tasks: [{name:"大昭寺巡航", place_name:"大昭寺", craft:1},
+           {name:"八廓街巡航", place_name:"八廓街", craft:1},
+           {name:"罗布林卡巡航", place_name:"罗布林卡", craft:1},
+           {name:"仙足岛巡航", place_name:"仙足岛", craft:2}]
+  field_evidence: { access_mode:["依次巡航"], uav_count:["两架无人机"] }
 
 用户："3架飞机待命，1个火灾点，派最近的过去"
 → scenario: { access_mode:"single", return_mode:null, cooperative:false, has_dependencies:false, ...其余 null }
+→ uav_count: null        // "3架待命"是机队状态，不是这次派几架；派几架由「派最近的」决定
 → tasks: 1 个 { name:"火灾点侦察", priority:"urgent" }        // 没提地名 → 不填 place_name
 
 用户："一架机依次去色拉寺、大昭寺、罗布林卡巡检，色拉寺那个最急"
 → scenario: { access_mode:"multi", priority_mix:true, cooperative:false, has_dependencies:false }
-→ tasks: [{name:"色拉寺巡检", place_name:"色拉寺", priority:"urgent"},
-           {name:"大昭寺巡检", place_name:"大昭寺"},
-           {name:"罗布林卡巡检", place_name:"罗布林卡"}]
+→ uav_count: 1
+→ tasks: [{name:"色拉寺巡检", place_name:"色拉寺", priority:"urgent", craft:1},
+           {name:"大昭寺巡检", place_name:"大昭寺", craft:1},
+           {name:"罗布林卡巡检", place_name:"罗布林卡", craft:1}]
 → field_evidence: { access_mode:["依次去"], priority_mix:["最急"] }
    // 注意：不填任何坐标，坐标由后端查 POI 库
 
 用户："两架飞机送药，中途要换电，送完不用回来"
 → scenario: { access_mode:"multi", return_mode:"open", charging:true, cooperative:false, has_dependencies:false }
+→ uav_count: 2
 
 用户："你好"
 → scenario: 全 null；tasks: []；field_evidence: {}`;

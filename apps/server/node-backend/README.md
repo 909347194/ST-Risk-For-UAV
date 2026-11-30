@@ -606,15 +606,58 @@ cd ../python-fastapi-backend && python scripts/e2e_airspace_plan.py
 `request` 就是 **可直接 POST 给 Python `/api/v1/tasks/allocate` 的报文**（字段名
 snake_case，与 `AllocateRequest` 一一对应）。`allocation` 只在 `execute: true` 时出现。
 
-另有两个给调度用的判定字段：
+另有几个给调度用的判定字段：
 
 | 字段 | 含义 |
 |---|---|
 | `uavCount` | 原文里的机数（「一架」→ 1，没说 → null） |
-| `singleCraftTour` | `uavCount === 1` 且识别到 ≥2 个任务点：**一架机依次飞完**，不要调分配器 |
+| `fleetSize` | 本次**实际派出**的机数：`request.uavs` 已按它裁剪，点 2 架就不会塞 4 架 |
+| `crafts` | 用户点名「哪架飞哪些点」时的精确指派（见下），按架号升序 |
+| `preciseAssignment` | `crafts` 覆盖了全部任务，可以直接按锁定结果执行 |
+| `singleCraftTour` | 只派 1 架且识别到 ≥2 个任务点：**一架机依次飞完**，不要调分配器 |
 | `returnHome` | 巡回末尾是否补返航段（原文说「不用回来」时为 false） |
 | `degraded` | LLM 没吐 `emit_plan`、本次用 POI 词典规则兜底解析 |
 | `altitude` | 原文里识别到的飞行高度（米）。**null = 没说**，前端据此弹框问高度 |
+
+#### 机数与架次（`uav_count` / `craft`）
+
+LLM 除了识别场景，还要填两样东西：
+
+- `uav_count`：用户**点名的总机数**（「派两架」→ 2）。没说就 null，不按任务个数猜。
+- 每个任务的 `craft`：这个点由第几架去（1 起）。「一架依次去 A、B、C，另一架去 D」
+  → A/B/C 都是 1，D 是 2；「第一架/1号机」直接指定；用户没说谁去哪就全部省略。
+
+service 层据此做两件事：
+
+1. **裁机队**：`request.uavs` 只保留 `fleetSize` 架。有分组时逐架挑「离该架第一个
+   任务点最近」的机（同距按 id），没有分组就按任务重心挑——库里其余 idle 机不参与。
+2. **锁指派**：每个点都带 `craft` 时生成 `crafts`，把架号映射到具体 `uavId`，
+   并给出 `estimated_cost`（欧氏距离 × 优先级权重，与 Python 分配器同口径）。
+   这时前端**不调 `/tasks/allocate`**，避免 CW/匈牙利把用户的分组重新分车。
+
+```json
+{
+  "uavCount": 2,
+  "fleetSize": 2,
+  "preciseAssignment": true,
+  "crafts": [
+    { "index": 1, "uavId": "uav-03", "mode": "tour", "returnHome": true,
+      "tasks": [{ "id": "nl-a1", "name": "大昭寺巡航", "place": "大昭寺",
+                  "position": {"x":175,"y":319,"z":0}, "cost": 91.2 },
+                { "id": "nl-b2", "name": "八廓街巡航", "place": "八廓街", "...": "..." },
+                { "id": "nl-c3", "name": "罗布林卡巡航", "place": "罗布林卡", "...": "..." }] },
+    { "index": 2, "uavId": "uav-01", "mode": "single", "returnHome": true,
+      "tasks": [{ "id": "nl-d4", "name": "仙足岛巡航", "place": "仙足岛", "...": "..." }] }
+  ]
+}
+```
+
+`request.uavs` 同步只含 `uav-03`、`uav-01`。`craft` 缺失时用「第 N 架 / N 号机 /
+另一架 / 剩下的」按地名在原文里的位置规则兜底分组（`craft-plan.ts`）。
+
+前端据此分两路：`crafts` 里有 `mode: "tour"` 的架 → 每架调一次
+`/airspace/plan-route` 生成自己的航线；全是 `single` → 直接按 `crafts` 记分配结果
+（`algorithm_used: "locked"`），都不再让分配器换机。
 
 `singleCraftTour: true` 时前端不调 `/tasks/allocate`（会拆成多架），改调
 `/airspace/plan-route` 并把 `returnToStart` 设成 `returnHome`。
@@ -674,7 +717,10 @@ LLM 只判断「是不是一架飞多点、机型是否异构」，算法由 ser
 
 ### 会告警但不阻断的情况
 
-- 指令说「2 架」但库里 idle 只有 1 架 → 按实际机数分配并告警
+- 指令说「2 架」但库里 idle 只有 1 架 → 按实际 1 架派并告警
+- 指令说「2 架」而库里 idle 有 4 架 → 只派 2 架，其余不参与（`request.uavs` 已裁）
+- 用户点名了分组但分组里出现第 N 架 > 点名机数 → 按分组架数派并告警
+- 架号分组没能覆盖全部任务 → 不生成 `crafts`，退回分配器分车（任务不会凭空消失）
 - 指令说「一架」却有多个任务点 → 标记 `singleCraftTour`，不再按 10 架分车
 - LLM 两次都没吐 `emit_plan`（deepseek-flash 偶发空回复）→ 用 `pois` 词典按出现顺序
   抠地名 + 关键词判机数/返航，返回 `degraded: true` 并告警，不让整句话直接报错
