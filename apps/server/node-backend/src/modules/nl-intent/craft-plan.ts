@@ -104,9 +104,145 @@ function planarDist(uav: UavRow, p: { x: number; y: number }): number {
 }
 
 /**
+ * 同距时的兜底顺序：电量高的先派（同样的路它能飞更久），再按 id 保证结果可复现。
+ * 只比 id 会让「所有机位重合 / 坐标缺失」的场景永远派 01、02、03。
+ */
+function preferUav(a: UavRow, b: UavRow): boolean {
+  if (a.battery !== b.battery) return a.battery > b.battery;
+  return a.id < b.id;
+}
+
+/**
+ * 没分组、只点名机数时挑机：**按就近**，不是取离重心最近的那几架。
+ *
+ * 贪心覆盖：每轮选「能让还没被覆盖的任务点的最近距离和降得最多」的那架，
+ * 相当于 k-median 的贪心解 —— 主城区的点会自然分给各自最近的机，
+ * 而不是全挤在离重心最近的 01/02 上。返回顺序即挑选顺序（越有用越靠前）。
+ */
+export function pickFleetByCoverage(
+  uavs: UavRow[],
+  size: number,
+  points: Array<{ x: number; y: number }>,
+): UavRow[] {
+  const limit = Math.max(1, Math.min(size, uavs.length));
+  const free = [...uavs];
+  const picked: UavRow[] = [];
+  // 每个任务点当前最近的取机距离；Infinity = 还没被任何已选机覆盖
+  const covered = points.map(() => Number.POSITIVE_INFINITY);
+
+  while (picked.length < limit && free.length > 0) {
+    let bestIdx = 0;
+    let bestGain = -1;
+    let bestSum = Number.POSITIVE_INFINITY;
+
+    for (let i = 0; i < free.length; i += 1) {
+      const cand = free[i];
+      let gain = 0;
+      let sum = 0;
+      for (let j = 0; j < points.length; j += 1) {
+        const d = planarDist(cand, points[j]);
+        sum += d;
+        if (covered[j] !== Number.POSITIVE_INFINITY) {
+          gain += Math.max(0, covered[j] - d);
+        }
+      }
+      if (i === 0) {
+        bestIdx = 0;
+        bestGain = gain;
+        bestSum = sum;
+        continue;
+      }
+      if (gain > bestGain + 1e-9) {
+        bestIdx = i;
+        bestGain = gain;
+        bestSum = sum;
+      } else if (gain > bestGain - 1e-9) {
+        // 覆盖收益打平：先比到所有任务的距离和，再比电量/id
+        const cur = free[bestIdx];
+        const tieBetter =
+          sum < bestSum - 1e-9 ||
+          (Math.abs(sum - bestSum) <= 1e-9 && preferUav(cand, cur));
+        if (tieBetter) {
+          bestIdx = i;
+          bestGain = Math.max(bestGain, gain);
+          bestSum = sum;
+        }
+      }
+    }
+
+    const chosen = free.splice(bestIdx, 1)[0];
+    picked.push(chosen);
+    points.forEach((p, j) => {
+      covered[j] = Math.min(covered[j], planarDist(chosen, p));
+    });
+  }
+
+  return picked;
+}
+
+/**
+ * 矩形最小代价指派（行数 ≤ 列数）：返回每行选中的列号。
+ * 用来把「第几架」整体分给无人机 —— 逐架贪心会让第一架先抢走第二架更近的机。
+ */
+function assignMinCost(cost: number[][]): number[] {
+  const n = cost.length;
+  const m = cost[0].length;
+  const INF = Number.POSITIVE_INFINITY;
+  const u = new Array<number>(n + 1).fill(0);
+  const v = new Array<number>(m + 1).fill(0);
+  const p = new Array<number>(m + 1).fill(0);
+  const way = new Array<number>(m + 1).fill(0);
+
+  for (let i = 1; i <= n; i += 1) {
+    p[0] = i;
+    let j0 = 0;
+    const minv = new Array<number>(m + 1).fill(INF);
+    const used = new Array<boolean>(m + 1).fill(false);
+    do {
+      used[j0] = true;
+      const i0 = p[j0];
+      let delta = INF;
+      let j1 = 0;
+      for (let j = 1; j <= m; j += 1) {
+        if (used[j]) continue;
+        const cur = cost[i0 - 1][j - 1] - u[i0] - v[j];
+        if (cur < minv[j]) {
+          minv[j] = cur;
+          way[j] = j0;
+        }
+        if (minv[j] < delta) {
+          delta = minv[j];
+          j1 = j;
+        }
+      }
+      for (let j = 0; j <= m; j += 1) {
+        if (used[j]) {
+          u[p[j]] += delta;
+          v[j] -= delta;
+        } else {
+          minv[j] -= delta;
+        }
+      }
+      j0 = j1;
+    } while (p[j0] !== 0);
+    do {
+      const j1 = way[j0];
+      p[j0] = p[j1];
+      j0 = j1;
+    } while (j0 !== 0);
+  }
+
+  const res = new Array<number>(n).fill(-1);
+  for (let j = 1; j <= m; j += 1) {
+    if (p[j] !== 0) res[p[j] - 1] = j - 1;
+  }
+  return res;
+}
+
+/**
  * 按机数裁剪机队：点名的架数 N 才是这次要动的机，库里其余 idle 机不参与。
- * 有分组时逐架挑「离该架第一个点最近」的机（同距按 id 排，结果可复现），
- * 剩下的槽位再按到全局锚点的距离补齐。
+ * 有分组时把「第几架」整体分给无人机，**总距离最小**（不是逐架贪心抢最近的）；
+ * 同距先比电量，再按 id 保证可复现。剩下的槽位按到全局锚点的距离补齐。
  */
 export function pickFleet(
   uavs: UavRow[],
@@ -125,18 +261,32 @@ export function pickFleet(
     for (const cand of free) {
       const d = planarDist(cand, target);
       const db = planarDist(best, target);
-      if (d < db || (d === db && cand.id < best.id)) best = cand;
+      if (d < db - 1e-9 || (Math.abs(d - db) <= 1e-9 && preferUav(cand, best))) best = cand;
     }
     free.splice(free.indexOf(best), 1);
     return best;
   };
 
-  for (const slot of slots) {
-    if (picked.length >= limit) break;
-    const chosen = takeNearest(slot.anchor);
-    if (!chosen) break;
-    byCraft.set(slot.craft, chosen);
-    picked.push(chosen);
+  const activeSlots = slots.slice(0, limit);
+  if (activeSlots.length > 0) {
+    // 同距兜底：电量高的排前、编号小的排前 —— 用远小于 1 m 的惩罚项塞进代价里
+    const maxBattery = Math.max(...uavs.map((u) => u.battery), 1);
+    const cost = activeSlots.map((slot) =>
+      uavs.map(
+        (uav) =>
+          planarDist(uav, slot.anchor) +
+          (maxBattery - uav.battery) * 1e-7 +
+          uavs.indexOf(uav) * 1e-12,
+      ),
+    );
+    const assign = assignMinCost(cost);
+    activeSlots.forEach((slot, i) => {
+      const uav = uavs[assign[i]];
+      if (!uav) return;
+      byCraft.set(slot.craft, uav);
+      picked.push(uav);
+      free.splice(free.indexOf(uav), 1);
+    });
   }
 
   while (picked.length < limit) {

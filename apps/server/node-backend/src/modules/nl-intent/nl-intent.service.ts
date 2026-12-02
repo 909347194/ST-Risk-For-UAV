@@ -24,6 +24,7 @@ import {
   normalizeCraft,
   pairCost,
   pickFleet,
+  pickFleetByCoverage,
   splitCraftsByText,
   uavCountInText,
 } from './craft-plan';
@@ -425,20 +426,39 @@ export class NlIntentService {
       );
     }
 
-    // 锚点：分组的用该架第一个点挑最近的机；没分组就用全部任务的重心
-    const centroid =
-      tasks.length > 0
+    // 锚点只用**有真实坐标**的点：坐标缺失的点位置是 (0,0) 占位，
+    // 拿它算距离会把挑机全拽到离原点最近的那几架（看起来就是「永远 01、02」）。
+    const located = tasks.filter((t) => !t.coordinateMissing);
+    const anchorOf = (list: ParsedTask[]): { x: number; y: number } =>
+      list.length > 0
         ? {
-            x: tasks.reduce((s, t) => s + t.position.x, 0) / tasks.length,
-            y: tasks.reduce((s, t) => s + t.position.y, 0) / tasks.length,
+            x: list.reduce((s, t) => s + t.position.x, 0) / list.length,
+            y: list.reduce((s, t) => s + t.position.y, 0) / list.length,
           }
         : { x: 0, y: 0 };
+
+    // 分组的架：用该架第一个「有坐标」的点挑最近的机；整组都没坐标才退回重心
     const slots = allGrouped
       ? [...grouped.entries()]
           .sort((a, b) => a[0] - b[0])
-          .map(([craft, idxs]) => ({ craft, anchor: tasks[idxs[0]].position }))
+          .map(([craft, idxs]) => {
+            const items = idxs.map((i) => tasks[i]);
+            const withPos = items.filter((t) => !t.coordinateMissing);
+            return { craft, anchor: (withPos[0] ?? items[0]).position };
+          })
       : [];
-    const { picked, byCraft } = pickFleet(uavs, fleetSize, slots, centroid);
+
+    // 没分组：按「就近覆盖」挑 N 架（每架负责离它最近的点），不再取离重心最近的几架
+    const { picked, byCraft } = allGrouped
+      ? pickFleet(uavs, fleetSize, slots, anchorOf(located))
+      : {
+          picked: pickFleetByCoverage(
+            uavs,
+            fleetSize,
+            (located.length > 0 ? located : tasks).map((t) => t.position),
+          ),
+          byCraft: new Map<number, UavRow>(),
+        };
 
     const crafts: CraftAssignment[] = [];
     const usedUavIds = new Set<string>();
