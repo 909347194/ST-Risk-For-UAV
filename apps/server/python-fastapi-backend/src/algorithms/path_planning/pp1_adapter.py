@@ -62,6 +62,8 @@ _MAX_WAYPOINTS = 120
 _DEFAULT_AGL_M = 30.0
 #: 终点在空地、且调用方没给高度时的默认真高（米）—— 与库的飞行带下限对齐
 _DEFAULT_GOAL_AGL_M = 10.0
+#: 飞行带边界容差（米）：只吸收轨迹取点/浮点误差，超过这个量仍按越界报错
+_BAND_EPS = 0.05
 #: 复用的 ctx 条数。ctx 里只有小窗口栅格，8 条足够覆盖并发请求
 _CTX_CACHE_SIZE = 8
 #: 合成世界目录的根（按缓存键分目录，跨请求复用）
@@ -438,11 +440,20 @@ def _abs_z(z: float | None, band: tuple[float, float]) -> float:
     ``z <= 0`` 表示调用方没指定高度（本服务 z 默认 0），按 30 m 真高补；
     ``z > 0`` 原样当绝对高程，超出飞行带交给库报 ``out_of_flight_band``，
     不在这里静默夹取——夹了就看不出调用方口径错了。
+
+    唯一例外是**浮点级越界**（``_BAND_EPS`` 以内）：多点航线的下一段起点
+    取的是上一段轨迹末点的 z（如 9.99998），带上限正好卡在带边上，不夹就会
+    把一条本来合法的航线误报成 ``out_of_flight_band``。
     """
+    lo, hi = band
     if z is None or float(z) <= 0.0:
-        lo, hi = band
         return min(max(_DEFAULT_AGL_M, lo), hi)
-    return float(z)
+    value = float(z)
+    if lo - _BAND_EPS <= value < lo:
+        return lo
+    if hi < value <= hi + _BAND_EPS:
+        return hi
+    return value
 
 
 def _raise_infeasible(res) -> None:

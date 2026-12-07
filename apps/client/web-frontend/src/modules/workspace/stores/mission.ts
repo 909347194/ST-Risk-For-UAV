@@ -939,7 +939,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
           ? '这句话里没说清要去哪，请在地图上点出任务点'
           : missingPos
             ? `没识别到${missing.join('和')}`
-            : `这句话里没说飞行高度，确认一下每个任务点的真高（默认 ${alt} m）`,
+            : `这句话里没说飞行高度，确认一下每个任务点的巡航高度（默认 ${alt} m；终点高度会按楼顶/空地自动定）`,
         parsed,
       });
       const list = rows
@@ -1093,15 +1093,15 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     if (usable.length < 2) throw new Error('单机巡回至少需要两个任务点，试试「派一架无人机巡航大昭寺、八廓街」。');
     if (!fleet.model) throw new Error('空域模型未加载');
 
-    // 每个停靠点只带**用户明确给过**的高度（弹框里逐点确认过）；没给就传 0，
-    // 由后端按「终点与建筑的关系」判定（楼内 → 楼顶 + 10 m，空地 → 10 m）。
+    // 停靠点高度一律交给后端判定（楼内 → 楼顶 + 10 m，空地 → 10 m）。
+    // 弹框里确认的"高度"是**巡航高度**（飞行高度），不是终点高度，别再往下传。
     const stops = usable.map(({ task, lon, lat }) => ({
       name: (task.place || task.name || '停靠点').split(/\s+/)[0],
       lon,
       lat,
       x: task.position.x,
       y: task.position.y,
-      alt: task.position.z && task.position.z > 0 ? clampAlt(task.position.z) : 0,
+      alt: 0,
     }));
     // 巡航高度单独算（高度切片 / 起点爬升用），不被"终点默认高度"带走
     const cruiseAlt = clampAlt(altOverride ?? altitudeFromText(text) ?? draft.flightAltitude);
@@ -1226,15 +1226,16 @@ export const useMissionStore = defineStore('workspace-mission', () => {
           .filter((v): v is { task: ParsedTask; lon: number; lat: number } => Boolean(v));
         if (items.length === 0) continue;
 
+        // 与 tourFlow 同口径：停靠点高度交给后端判定，弹框确认的高度只算巡航高度
         const stops = items.map(({ task, lon, lat }) => ({
           name: (task.place || task.name || '停靠点').split(/\s+/)[0],
           lon,
           lat,
           x: task.position.x,
           y: task.position.y,
-          alt: clampAlt(task.position.z || alt),
+          alt: 0,
         }));
-        const cruiseAlt = Math.max(...stops.map((s) => s.alt));
+        const cruiseAlt = alt;
         const assigneeId = craft.uavId || fleet.selectedUavId || fleet.uavs[0]?.id || 'uav-01';
         const start = uavLonLat(assigneeId) ?? preferredStartLonLat() ?? { ...DEFAULT_START };
         const returnHome = craft.returnHome !== false;

@@ -8,14 +8,14 @@
       <div class="dialog-head">
         <div>
           <div class="dialog-title">补充任务点</div>
-          <div class="dialog-sub">{{ clarify.reason || '确认每个任务点的位置和高度后再执行' }}</div>
+          <div class="dialog-sub">{{ clarify.reason || '确认每个任务点的位置和巡航高度后再执行（终点高度按楼顶/空地自动定）' }}</div>
         </div>
         <button class="icon-btn" title="关闭" @click="mission.clarifyCancel()">×</button>
       </div>
 
       <div class="dialog-body">
         <div class="bulk">
-          <span class="bulk-label">统一高度</span>
+          <span class="bulk-label">统一巡航高度</span>
           <input
             v-model.number="bulkAlt"
             class="input mono bulk-input"
@@ -69,7 +69,7 @@
                 />
               </div>
               <div class="field">
-                <label>高度 (m)</label>
+                <label>巡航高度 (m)</label>
                 <input
                   class="input mono"
                   type="number"
