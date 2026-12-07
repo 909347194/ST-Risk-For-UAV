@@ -22,8 +22,11 @@ import type { AgentEvent, AgentOptions } from '@earendil-works/pi-agent-core';
 import type { PlannerRunContext } from '@/agents/core/planner-context';
 import { createPlannerAgent } from '@/agents/planner/planner.agent';
 import { buildPlannerSystemPrompt } from '@/agents/planner/system-prompt';
-import type { DispatchRepository } from '@/services/db/dispatch.repo';
-import type { WorkerRouter } from '@/orchestration/worker-router';
+// DispatchRepository / WorkerRouter 必须是**值导入**：构造器注入依赖
+// emitDecoratorMetadata 读到的运行时类型，`import type` 编译后被擦除，
+// Nest 只能看到 Function → UnknownDependenciesException。别改回 import type。
+import { DispatchRepository } from '@/services/db/dispatch.repo';
+import { WorkerRouter } from '@/orchestration/worker-router';
 import { createBeforeToolCallHook, EXECUTION_POLICY_DEFAULTS } from '@/orchestration/execution-policy';
 import { createAfterToolCallHook, ToolExecutionTracker } from '@/orchestration/feedback-handler';
 import { createFinishTurnHook } from '@/orchestration/replanner';
