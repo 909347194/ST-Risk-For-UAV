@@ -143,28 +143,43 @@ class AirspaceDbRepository:
             return {}
         return dict(row)
 
-    async def roof_at_local(self, model_id: str, x: float, y: float) -> float:
-        """局部米制点位上的建筑顶高（0 = 空地）
+    async def goal_clearance(self, model_id: str, x: float, y: float) -> dict:
+        """终点处的高度画像：``{roof_m, nearby_m}``
 
-        用**真实足迹**判，不走 `airspace_obstacle_circles`：规划用的圆按
-        `flight_altitude` 切过高度，低于巡航高度的楼不在圆表里，拿圆判定会把
-        "终点在楼内"误判成空地。
+        * ``roof_m``：该点所在建筑顶高（0 = 空地），用**真实足迹**判——
+          规划用的圆按高度切过，低楼不在圆表里，拿圆判会把"终点在楼内"误判成空地；
+        * ``nearby_m``：周边 8 m 内（按规划圆口径，圆本身已比足迹大）最高建筑。
+          空地也要看它：老城街面 10 m 高度净空不足，直接给 10 会被库判
+          ``start_or_goal_blocked``。与 Node 端 `auto_alt_m` 同口径。
         """
         async with self._session_factory() as session:
             row = (await session.execute(text("""
-                SELECT COALESCE(MAX(o.height_m), 0.0) AS roof_m
-                FROM airspace_obstacles o
-                JOIN airspace_models m ON m.id = o.model_id
-                WHERE o.model_id = :mid
-                  AND ST_Intersects(
-                        o.footprint,
-                        ST_Transform(
-                            ST_SetSRID(ST_MakePoint(m.origin_x + :x, m.origin_y + :y), m.srid),
-                            4326
-                        )
-                  )
+                WITH m AS (
+                    SELECT origin_x, origin_y, srid FROM airspace_models WHERE id = :mid
+                ),
+                pt AS (
+                    SELECT ST_Transform(
+                               ST_SetSRID(ST_MakePoint(m.origin_x + :x, m.origin_y + :y), m.srid),
+                               4326
+                           ) AS g
+                    FROM m
+                )
+                SELECT
+                    COALESCE((
+                        SELECT MAX(o.height_m) FROM airspace_obstacles o, pt
+                        WHERE o.model_id = :mid AND ST_Intersects(o.footprint, pt.g)
+                    ), 0.0) AS roof_m,
+                    COALESCE((
+                        SELECT MAX(o.height_m)
+                        FROM airspace_obstacle_circles c
+                        JOIN airspace_obstacles o ON o.id = c.obstacle_id
+                        WHERE c.model_id = :mid
+                          AND sqrt((c.cx - :x) ^ 2 + (c.cy - :y) ^ 2) <= c.r + 8
+                    ), 0.0) AS nearby_m
             """), {"mid": model_id, "x": x, "y": y})).mappings().first()
-        return float(row["roof_m"]) if row else 0.0
+        if row is None:
+            return {"roof_m": 0.0, "nearby_m": 0.0}
+        return {"roof_m": float(row["roof_m"]), "nearby_m": float(row["nearby_m"])}
 
     # ── 映射 ──────────────────────────────────────────
 

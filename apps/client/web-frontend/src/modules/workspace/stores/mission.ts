@@ -42,6 +42,8 @@ export interface ClarifyRow {
   lat: number | null;
   /** 该任务点高度（米，相对地面）；null = 没指定，规划时按「楼顶+10 / 空地 10」自动定 */
   alt: number | null;
+  /** 自动判定出来的高度（楼顶/空地），仅用于回显；alt 为 null 时以它为准 */
+  autoAlt: number | null;
   /** 地名没命中时库里的相似项，纯提示 */
   suggestions: string[];
   /** 位置是解析阶段就定下来的（不是用户刚点的） */
@@ -376,6 +378,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       lon: input.lon ?? null,
       lat: input.lat ?? null,
       alt: input.alt ?? null,
+      autoAlt: input.autoAlt ?? null,
       suggestions: input.suggestions ?? [],
       fromParse: input.fromParse ?? false,
     };
@@ -405,6 +408,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       lon: task.resolved ? task.lon : null,
       lat: task.resolved ? task.lat : null,
       alt: task.z > 0 ? clampAlt(task.z) : null,
+      autoAlt: null,
       suggestions: task.suggestions ?? [],
       fromParse: task.resolved,
     }));
@@ -424,6 +428,9 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     clarify.pickingKey = null;
     clarify.error = '';
     clarify.submitting = false;
+
+    // 先把自动高度算出来回显（有位置的行）
+    void refreshAutoAlt();
 
     // 弹框靠左停靠，镜头挪到任务点中间，右侧地图正好能看到要确认的点
     const placed = input.rows.filter(
@@ -455,6 +462,33 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     clarify.parsed = null;
   }
 
+  /**
+   * 每行的「自动高度」：楼顶 + 10 m，空地 10 m（与后端 `_goal_z` 同口径）。
+   * 只用来在弹框里**回显**——用户不改就仍传 0，最终高度由后端判定，
+   * 免得前端这套估算和后端真值长期漂移。
+   */
+  async function refreshAutoAlt() {
+    const fleet = useFleetStore();
+    const modelId = fleet.modelId;
+    await Promise.all(
+      clarify.rows.map(async (row) => {
+        if (row.lon === null || row.lat === null) {
+          row.autoAlt = null;
+          return;
+        }
+        try {
+          const res = await nodeApi.clearance(modelId, row.lon, row.lat);
+          // 后端算好的自动高度（楼内楼顶+10 / 空地周边楼高+10）；兜底用旧口径
+          row.autoAlt =
+            res.auto_alt_m ??
+            (res.clearance_m > 0 ? Math.ceil(res.clearance_m + 10) : 10);
+        } catch {
+          row.autoAlt = null;
+        }
+      }),
+    );
+  }
+
   function clarifyAddRow() {
     const alt = clarify.rows[0]?.alt ?? null;
     clarify.rows.push(makeRow({ name: `任务点${clarify.rows.length + 1}`, alt }));
@@ -481,6 +515,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     }
     clarify.pickingKey = null;
     picking.value = null;
+    if (row) void refreshAutoAlt();
   }
 
   function clarifyCancelPick() {
@@ -1546,6 +1581,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     toLocalPoint,
     clarifyAddRow,
     clarifyRemoveRow,
+    refreshAutoAlt,
     clarifyPick,
     clarifyApplyPoint,
     clarifyCancelPick,

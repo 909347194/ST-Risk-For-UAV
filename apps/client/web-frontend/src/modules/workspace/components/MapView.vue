@@ -517,17 +517,25 @@ function drawMissionRoute(source: Cesium.CustomDataSource, route: MissionRoute) 
     });
   }
 
-  // 起飞点（返航终点也是这里）
+  // 起飞点（返航终点也是这里）——高度取第一段实际起点，别用巡航高度顶替
   source.entities.add({
-    position: cartesian(route.legs[0]?.from.lon ?? route.stops[0].lon, route.legs[0]?.from.lat ?? route.stops[0].lat, alt),
+    position: cartesian(
+      route.legs[0]?.from.lon ?? route.stops[0].lon,
+      route.legs[0]?.from.lat ?? route.stops[0].lat,
+      route.legs[0]?.waypoints[0]?.z ?? alt,
+    ),
     point: { pixelSize: 11, color: START_COLOR, outlineColor: Cesium.Color.WHITE, outlineWidth: 2 },
     label: labelOpts(route.returnHome ? '起飞 / 返航点' : '起飞点', START_COLOR),
   });
 
-  // 依次经过的停靠点
+  // 依次经过的停靠点：高度取该段航点末点的 z（楼顶+10 / 空地 10 的实际值），
+  // 不能再用巡航高度，否则标记飘在 100 m，和实际飞到的高度对不上
+  const goLegs = route.legs.filter((l) => l.kind === 'go');
   route.stops.forEach((stop, index) => {
+    const leg = goLegs[index];
+    const stopZ = leg?.waypoints[leg.waypoints.length - 1]?.z ?? alt;
     source.entities.add({
-      position: cartesian(stop.lon, stop.lat, alt),
+      position: cartesian(stop.lon, stop.lat, stopZ),
       point: {
         pixelSize: 13,
         color: STOP_COLOR,
@@ -643,8 +651,13 @@ function drawClarify() {
 
   mission.clarify.rows.forEach((row, index) => {
     if (row.lon === null || row.lat === null) return;
-    // 高度留空（null）= 由后端判定，弹框阶段先画在地面附近，别假装它是 80 m
-    const alt = row.alt !== null && Number.isFinite(row.alt) ? Math.max(1, row.alt) : 1;
+    // 高度留空（null）= 自动：有按楼顶/空地算出来的值就直接画在那个高度，没有先贴地
+    const alt =
+      row.alt !== null && Number.isFinite(row.alt)
+        ? Math.max(1, row.alt)
+        : row.autoAlt !== null && Number.isFinite(row.autoAlt)
+          ? Math.max(1, row.autoAlt)
+          : 1;
     source.entities.add({
       position: cartesian(row.lon, row.lat, alt),
       point: {

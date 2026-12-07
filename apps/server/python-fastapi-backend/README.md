@@ -300,8 +300,13 @@ src/
   按 30 m 真高补（本服务 `Position.z` 默认 0，Node 传来的也常是 0）。
 - **终点另有判定**（起终点口径不同，别混）：终点落在建筑内 ⇒ 抬到**楼顶 + 10 m**
   （显式给了更高高度就保留，给了更低也抬上来，否则必然 `start_or_goal_blocked`）；
-  终点在空地 ⇒ 没给高度用 **10 m**（并夹进自定义飞行带），给了就按给的飞。楼顶 + 10 m
-  不夹飞行带——楼高超过上限就该报 `out_of_flight_band`，压回去等于藏问题。
+  终点在空地 ⇒ 自动高度取**周边 8 m 内最高楼 + 10 m**（至少 10 m）。空地不能死给 10 m：
+  老城街面两侧十几米的楼会让 10 m 高度净空不足（`start_or_goal_blocked`），实测八廓街要 27 m。
+  直连传 `obstacles`（无库）时只退化成 10 m 兜底。楼顶 + 10 m 不夹飞行带——楼高超上限
+  就该报 `out_of_flight_band`，压回去等于藏问题。
+- **障碍高度切片按航线最低点**：切片的 `min_height` 取 `min(起点 z, 终点 z, flight_altitude) - 5 m`，
+  不是 `flight_altitude`。终点要下降到楼顶/地面时，低于巡航高度的楼同样是障碍；
+  只按巡航高度切会把它们全滤掉，规划器看不见楼就直飞，最后一段直接穿楼。
 - **回执分三态**：正常（有 `trajectory`）/ 降级（`degraded=true`，只有几何折线，时长不可信）/
   不可行（HTTP 4xx/5xx + `failure_code`）。降级是 `200`，别当成失败。
 - **距离与时长以库为准**：`plan.total_distance = metrics.length_m`、
@@ -490,8 +495,9 @@ uv run --no-sync python scripts/build_airspace_lhasa.py   --geojson "D:/西藏/�
 Python 侧参数是 snake_case（`model_id` / `flight_altitude` / `radius_scale` /
 `search_margin`），Node 侧是 camelCase，映射在 Node 的 `airspace.service.ts` 里。
 
-- `flight_altitude` 是**高度切片**：只有 `height_m >= flight_altitude` 的建筑构成障碍，
-  低于它的建筑被飞越（这是低空城市航线的正常语义，不是碰撞）。
+- `flight_altitude` 是**巡航高度**，不是切片阈值：切片取的是 `min(起点 z, 终点 z, flight_altitude) - 5 m`。
+  终点要降下来时（楼顶 + 10 / 空地自动高度），低于巡航高度的楼同样是障碍——
+  只按 `flight_altitude` 切会把它们全滤掉，规划器看不见楼就直飞，最后一段就穿楼。
 - 障碍物按「起终点包络外扩 `search_margin`」裁剪，超出上限直接 400 而不是静默截断。
 - 规划由 `pp1` 引擎执行（起点净空不足会直接 400；终点落在建筑内会自动抬到楼顶 + 10 m，
   不必手改坐标）；带 `model_id` 的请求仍会用 `is_path_clear` 沿航段独立复核一遍，

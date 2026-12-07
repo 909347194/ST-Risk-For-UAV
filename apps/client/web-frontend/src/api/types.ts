@@ -277,6 +277,10 @@ export interface ClearanceResult {
   clearance_m: number;
   x: number;
   y: number;
+  /** 周边 8 m 内最高建筑（空地判断用） */
+  nearby_max_m?: number;
+  /** 自动终点高度：楼内 楼顶+10；空地 周边最高楼+10（至少 10） */
+  auto_alt_m?: number;
 }
 
 export interface SpaceMeta {

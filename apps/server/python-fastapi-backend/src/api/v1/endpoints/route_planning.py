@@ -7,11 +7,15 @@
 """
 
 import asyncio
+import math
 import time
 
 from fastapi import APIRouter, HTTPException
 
-from src.algorithms.path_planning._common import GOAL_ROOF_CLEARANCE_M
+from src.algorithms.path_planning._common import (
+    DEFAULT_GOAL_AGL_M,
+    GOAL_ROOF_CLEARANCE_M,
+)
 from src.api.v1.endpoints._persist import result_repo
 from src.domain.exceptions import AlgorithmNotFoundError, PathPlanningInfeasible
 from src.domain.models import Obstacle
@@ -33,8 +37,15 @@ _NEED_DB = (
 _CIRCLE_LIMIT = 40000
 
 
-async def _obstacles_from_model(req: PlanRequest) -> tuple[list[Obstacle], dict[str, float]]:
-    """空域模型 → 规划器障碍物 + 规划包络（几何运算全在 SQL 里）"""
+async def _obstacles_from_model(
+    req: PlanRequest, min_height: float | None = None
+) -> tuple[list[Obstacle], dict[str, float]]:
+    """空域模型 → 规划器障碍物 + 规划包络（几何运算全在 SQL 里）
+
+    `min_height` 传**航线实际会经过的最低高度**（不是巡航高度）：终点要下降到
+    楼顶/地面时，低于巡航高度的楼同样是障碍；只按 `flight_altitude` 切会把它们
+    全滤掉，规划器看不见楼就直飞，最后一段就穿楼。
+    """
     repo = get_airspace_repository()
     if repo is None:
         raise HTTPException(status_code=503, detail=_NEED_DB)
@@ -45,7 +56,7 @@ async def _obstacles_from_model(req: PlanRequest) -> tuple[list[Obstacle], dict[
     rows = await repo.query_circles(
         req.model_id,
         bounds["x_min"], bounds["x_max"], bounds["y_min"], bounds["y_max"],
-        req.flight_altitude, req.radius_scale, _CIRCLE_LIMIT,
+        min_height, req.radius_scale, _CIRCLE_LIMIT,
     )
     if len(rows) >= _CIRCLE_LIMIT:
         raise HTTPException(
@@ -55,16 +66,16 @@ async def _obstacles_from_model(req: PlanRequest) -> tuple[list[Obstacle], dict[
     return airspace_service.circles_to_obstacles(rows), bounds
 
 
-async def _goal_roof_from_model(req: PlanRequest) -> float:
-    """终点处的建筑顶高（米，0 = 空地）
+async def _goal_profile_from_model(req: PlanRequest) -> dict:
+    """终点处的高度画像：楼顶（足迹口径）+ 周边最高楼（圆口径）
 
-    按**真实足迹**查，不走规划用的障碍圆：圆按 `flight_altitude` 切过高度，
-    低于巡航高度的楼根本不在圆表里，用圆判会把"终点在楼内"误判成空地。
+    按**真实足迹**判终点是否在楼内，不走规划用的障碍圆：圆按 `flight_altitude`
+    切过高度，低于巡航高度的楼根本不在圆表里，用圆判会把"终点在楼内"误判成空地。
     """
     repo = get_airspace_repository()
     if repo is None:
-        return 0.0
-    return await repo.roof_at_local(req.model_id, req.goal.x, req.goal.y)
+        return {"roof_m": 0.0, "nearby_m": 0.0}
+    return await repo.goal_clearance(req.model_id, req.goal.x, req.goal.y)
 
 
 @router.post("/plan", response_model=PlanResponse)
@@ -72,18 +83,32 @@ async def plan_path(req: PlanRequest) -> PlanResponse:
     """提交航线规划请求
 
     带 `model_id` 时读库里的空域模型（保守圆覆盖 + 高度切片）：
-    低于 `flight_altitude` 的建筑不构成障碍。终点落在建筑内时抬到楼顶 + 10 m。
+    低于**航线最低高度**的建筑不构成障碍。终点落在建筑内时抬到楼顶 + 10 m。
     """
     obstacles = req.obstacles
     bounds = req.bounds
     goal = req.goal
     if req.model_id:
-        obstacles, bounds = await _obstacles_from_model(req)
-        roof = await _goal_roof_from_model(req)
-        if roof > 0.0:
-            goal = req.goal.model_copy(
-                update={"z": max(req.goal.z, roof + GOAL_ROOF_CLEARANCE_M)}
-            )
+        profile = await _goal_profile_from_model(req)
+        roof = profile["roof_m"]
+        nearby = profile["nearby_m"]
+        # 自动高度：楼内 → 楼顶 + 10；空地 → 周边最高楼 + 10（至少 10）。
+        # 空地也给 10 会在老城街面净空不足（库报 start_or_goal_blocked），
+        # 与 Node 端 auto_alt_m 同口径。
+        auto_alt = roof + GOAL_ROOF_CLEARANCE_M if roof > 0.0 else max(
+            DEFAULT_GOAL_AGL_M, math.ceil(nearby) + GOAL_ROOF_CLEARANCE_M
+        )
+        new_z = (
+            max(req.goal.z, roof + GOAL_ROOF_CLEARANCE_M) if req.goal.z > 0.0
+            else auto_alt
+        )
+        if new_z != req.goal.z:
+            goal = req.goal.model_copy(update={"z": new_z})
+        # 高度切片按航线实际会到达的最低点取（终点要下降时，低楼同样是障碍），
+        # 留 5 m 净空余量；只按 flight_altitude 切会让最后一段穿楼。
+        floors = [v for v in (req.start.z, goal.z, req.flight_altitude or 0.0) if v > 0.0]
+        min_height = max(0.0, min(floors) - 5.0) if floors else None
+        obstacles, bounds = await _obstacles_from_model(req, min_height)
 
     started = time.perf_counter()
     try:

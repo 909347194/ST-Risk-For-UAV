@@ -71,14 +71,15 @@
                 />
               </div>
               <div class="field">
-                <label>高度 (m)</label>
+                <label>高度 (m)<span v-if="row.alt === null && row.autoAlt !== null" class="auto-tag">自动</span></label>
                 <input
                   class="input mono"
+                  :class="{ auto: row.alt === null && row.autoAlt !== null }"
                   type="number"
                   :min="ALT_MIN"
                   :max="ALT_MAX"
                   step="1"
-                  :value="row.alt ?? ''"
+                  :value="row.alt ?? row.autoAlt ?? ''"
                   placeholder="自动"
                   @input="setAlt(row, $event)"
                 />
@@ -163,6 +164,8 @@ function setCoord(row: ClarifyRow, key: 'lon' | 'lat', event: Event) {
   row[key] = numOrNull(event);
   // 用户手改过坐标，就不再算「解析识别出来的位置」
   row.fromParse = false;
+  // 位置变了，自动高度（楼顶+10 / 空地 10）跟着重算
+  if (row.lon !== null && row.lat !== null) void mission.refreshAutoAlt();
 }
 
 function setAlt(row: ClarifyRow, event: Event) {
@@ -308,6 +311,17 @@ function setAlt(row: ClarifyRow, event: Event) {
 }
 .row-grid .field > label {
   font-size: 10px;
+}
+.auto-tag {
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--brand-soft);
+  color: var(--brand);
+  font-size: 9px;
+}
+.input.auto {
+  color: var(--muted);
 }
 .pick {
   height: 28px;

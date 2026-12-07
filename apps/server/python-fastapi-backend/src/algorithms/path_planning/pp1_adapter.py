@@ -41,7 +41,11 @@ from pathlib import Path
 
 import path_planning1 as pp1
 
-from src.algorithms.path_planning._common import GOAL_ROOF_CLEARANCE_M, validate_bounds
+from src.algorithms.path_planning._common import (
+    DEFAULT_GOAL_AGL_M,
+    GOAL_ROOF_CLEARANCE_M,
+    validate_bounds,
+)
 from src.domain.exceptions import PathPlanningInfeasible
 from src.domain.models import Obstacle, Position, Waypoint
 from src.utils.config import get_settings
@@ -60,8 +64,6 @@ _ANCHOR_LAT = 39.90
 _MAX_WAYPOINTS = 120
 #: 请求 z <= 0（未指定高度）时用的巡航真高，会被夹进飞行带
 _DEFAULT_AGL_M = 30.0
-#: 终点在空地、且调用方没给高度时的默认真高（米）—— 与库的飞行带下限对齐
-_DEFAULT_GOAL_AGL_M = 10.0
 #: 飞行带边界容差（米）：只吸收轨迹取点/浮点误差，超过这个量仍按越界报错
 _BAND_EPS = 0.05
 #: 复用的 ctx 条数。ctx 里只有小窗口栅格，8 条足够覆盖并发请求
@@ -431,7 +433,7 @@ def _goal_z(goal: Position, obstacles: list[Obstacle],
     if requested > 0.0:
         return requested
     lo, hi = band
-    return min(max(_DEFAULT_GOAL_AGL_M, lo), hi)
+    return min(max(DEFAULT_GOAL_AGL_M, lo), hi)
 
 
 def _abs_z(z: float | None, band: tuple[float, float]) -> float:
