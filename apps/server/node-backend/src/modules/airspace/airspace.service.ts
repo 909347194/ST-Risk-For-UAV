@@ -226,7 +226,9 @@ export class AirspaceService {
   async planRoute(input: AirspacePlanRouteInput) {
     const alt = input.flightAltitude ?? 80;
     const start = { ...input.start, alt: input.start.alt || alt };
-    const rawStops = input.stops.map((s, i) => ({ ...s, alt: s.alt || alt, sourceIndex: i }));
+    // 停靠点高度**不要**默认填巡航高度：0 = 没指定，交给 plan() 按「终点与建筑的关系」
+    // 判定（楼内 → 楼顶 + 10，空地 → 10）。巡航高度只用于起点与高度切片。
+    const rawStops = input.stops.map((s, i) => ({ ...s, alt: s.alt ?? 0, sourceIndex: i }));
 
     // 与上一点重合（<1 m）的停靠点跳过：Python 拒绝零长度航段，
     // 而「机正好停在该点上再巡航该点」这种输入是常见的。
@@ -246,7 +248,9 @@ export class AirspaceService {
     for (const stop of stops) {
       const leg = await this.plan({ ...input, start: cursor, goal: stop });
       legs.push(this.toLeg(legs.length, 'go', stop.sourceIndex, cursor, stop, leg));
-      cursor = stop;
+      // 下一段从"本段实际到达高度"起飞，而不是停靠点请求里的 0：
+      // 否则第二段起点会退回默认真高，和上一段终点对不上
+      cursor = { ...stop, alt: leg.goal.z };
     }
     if (input.returnToStart && distanceM(cursor, start) >= 1) {
       const leg = await this.plan({ ...input, start: cursor, goal: start });

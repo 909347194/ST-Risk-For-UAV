@@ -435,21 +435,27 @@ function drawRoute() {
   const start = plan.start;
   const goal = plan.goal;
   const alt = plan.flightAltitude ?? 80;
+  // 终点高度由后端按「终点与建筑的关系」判定（楼内 → 楼顶 + 10 m，空地 → 10 m），
+  // 不再跟巡航高度画在一起，否则标记会飘在 80 m 上看不出低了
+  const goalAlt = goal.z > 0 ? goal.z : alt;
   source.entities.add({
     position: cartesian(start.lon, start.lat, alt),
     point: { pixelSize: 11, color: START_COLOR, outlineColor: Cesium.Color.WHITE, outlineWidth: 2 },
     label: labelOpts('起点', START_COLOR),
   });
   source.entities.add({
-    position: cartesian(goal.lon, goal.lat, alt),
+    position: cartesian(goal.lon, goal.lat, goalAlt),
     point: { pixelSize: 11, color: GOAL_COLOR, outlineColor: Cesium.Color.WHITE, outlineWidth: 2 },
     label: labelOpts('终点', GOAL_COLOR),
   });
 
-  for (const [lon, lat] of [[start.lon, start.lat], [goal.lon, goal.lat]] as Array<[number, number]>) {
+  for (const [lon, lat, top] of [
+    [start.lon, start.lat, alt],
+    [goal.lon, goal.lat, goalAlt],
+  ] as Array<[number, number, number]>) {
     source.entities.add({
       polyline: {
-        positions: [cartesian(lon, lat, 0), cartesian(lon, lat, alt)],
+        positions: [cartesian(lon, lat, 0), cartesian(lon, lat, top)],
         width: 1,
         arcType: Cesium.ArcType.NONE,
         material: new Cesium.PolylineDashMaterialProperty({

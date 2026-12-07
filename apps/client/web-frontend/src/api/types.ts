@@ -51,7 +51,8 @@ export interface PlanResult {
   circleCount: number;
   boundsLocal: { x_min: number; x_max: number; y_min: number; y_max: number };
   start: { x: number; y: number; lon: number; lat: number };
-  goal: { x: number; y: number; lon: number; lat: number };
+  /** z = 实际执行的终点高度（楼内 → 楼顶 + 10 m；空地未给高度 → 10 m） */
+  goal: { x: number; y: number; z: number; lon: number; lat: number };
   plan: {
     uavId: string;
     taskId: string;

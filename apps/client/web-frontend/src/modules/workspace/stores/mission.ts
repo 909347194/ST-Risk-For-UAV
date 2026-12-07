@@ -671,7 +671,9 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         uavId,
         taskId: draft.taskId,
         start: { ...start, alt },
-        goal: { ...goal, alt },
+        // 终点高度不跟巡航高度走：传 0 让后端按「终点与建筑的关系」定
+        // （楼内 → 楼顶 + 10 m，空地 → 10 m），alt 只作为巡航高度/高度切片
+        goal: { ...goal, alt: 0 },
         flightAltitude: alt,
         searchMargin: draft.searchMargin,
         algorithm: draft.algorithm,
@@ -1091,18 +1093,19 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     if (usable.length < 2) throw new Error('单机巡回至少需要两个任务点，试试「派一架无人机巡航大昭寺、八廓街」。');
     if (!fleet.model) throw new Error('空域模型未加载');
 
-    const alt = clampAlt(altOverride ?? altitudeFromText(text) ?? draft.flightAltitude);
-    const returnHome = parsed.returnHome !== false;
-    // 每个停靠点用它自己的高度（弹框里逐点确认过），航线巡航高度取最大那个
+    // 每个停靠点只带**用户明确给过**的高度（弹框里逐点确认过）；没给就传 0，
+    // 由后端按「终点与建筑的关系」判定（楼内 → 楼顶 + 10 m，空地 → 10 m）。
     const stops = usable.map(({ task, lon, lat }) => ({
       name: (task.place || task.name || '停靠点').split(/\s+/)[0],
       lon,
       lat,
       x: task.position.x,
       y: task.position.y,
-      alt: clampAlt(task.position.z || alt),
+      alt: task.position.z && task.position.z > 0 ? clampAlt(task.position.z) : 0,
     }));
-    const cruiseAlt = Math.max(...stops.map((s) => s.alt));
+    // 巡航高度单独算（高度切片 / 起点爬升用），不被"终点默认高度"带走
+    const cruiseAlt = clampAlt(altOverride ?? altitudeFromText(text) ?? draft.flightAltitude);
+    const returnHome = parsed.returnHome !== false;
 
     const assignee = pickTourUav(stops, returnHome);
     const start = uavLonLat(assignee.id) ?? preferredStartLonLat() ?? { ...DEFAULT_START };
@@ -1157,7 +1160,15 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         ts: Date.now(),
       };
 
-      const chain = `${stops.map((s, i) => `${i + 1}.${s.name}(${s.alt}m)`).join(' → ')}${route.returnHome ? ' → 返航' : ''}`;
+      // 停靠点高度以后端判定结果为准（楼内 → 楼顶+10、空地 → 10），
+      // 不再回显前端请求里那个 0；取该段航点末点的 z
+      const goLegs = route.legs.filter((l) => l.kind === 'go');
+      const stopAlt = (i: number) => {
+        const leg = goLegs[i];
+        const z = leg?.waypoints[leg.waypoints.length - 1]?.z;
+        return Math.round(z ?? cruiseAlt);
+      };
+      const chain = `${stops.map((s, i) => `${i + 1}.${s.name}(${stopAlt(i)}m)`).join(' → ')}${route.returnHome ? ' → 返航' : ''}`;
       const detail = `${route.waypointCount} 航点 · ${route.legs.length} 段${route.returnHome ? '（含返航）' : ''}`;
       setLastAction('航线规划', 'ok', `${task.title} · ${fmtDistance(route.totalDistance)} · ${detail}`);
       await session.log({ action: '航线规划', status: 'ok', detail: `${task.title} ${detail}` });
