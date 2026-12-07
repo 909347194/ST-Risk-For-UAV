@@ -2,8 +2,7 @@
 
 from pydantic import BaseModel, Field
 
-from src.domain.enums import UAVStatus, TaskPriority, RiskLevel
-
+from src.domain.enums import RiskLevel, TaskPriority, UAVStatus
 
 # ── 基础 ──────────────────────────────────────────────
 
@@ -72,11 +71,31 @@ class PathPlan(BaseModel):
     total_distance: float = Field(ge=0, description="总距离 (m)")
     estimated_time: float = Field(ge=0, description="预计耗时 (s)")
 
+    # ── 规划器回执（pp1 口径，文档要求显式区分"不可行 / 降级 / 正常"）──
+    degraded: bool = Field(
+        default=False,
+        description="True = 只有几何折线、没有时间剖面；estimated_time 不可信",
+    )
+    failure_code: str | None = Field(
+        default=None, description="库失败码；成功为 none，降级/不可行时用于排障",
+    )
+    metrics: dict | None = Field(
+        default=None, description="规划器指标（length_m / duration_s / min_clearance_m 等）",
+    )
+
 
 class Obstacle(BaseModel):
     """障碍物（圆形）"""
     center: Position
     radius: float = Field(gt=0, description="半径 (m)")
+
+
+class ChargingStation(BaseModel):
+    """充电站"""
+    id: str
+    position: Position
+    power: float = Field(gt=0, description="充电功率 (W)")
+    slots: int = Field(default=1, ge=1, description="同时可服务无人机数")
 
 
 # ── 评估 ──────────────────────────────────────────────

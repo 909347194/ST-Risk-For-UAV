@@ -48,5 +48,10 @@ yarn-error.log*
 .DS_Store
 Thumbs.db
 
-# === WorkBuddy project/local memory (not source) ===
+# ===postman===
+.postman/
+postman/*
+
+# === workbuddy（本地记忆 / 对话工程空间，不入库） ===
 .workbuddy/
+spaces/

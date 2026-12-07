@@ -22,6 +22,19 @@ class InsufficientResourceError(DomainError):
         super().__init__(detail)
 
 
+class PathPlanningInfeasible(DomainError):
+    """航线规划不可行（带库的失败码与建议的 HTTP 状态）
+
+    按 path_planning1 文档分类：端点类（改点就能解决）→ 400；
+    走廊类（几何无解）→ 422；求解器缺陷（净空终检没过）→ 500。
+    """
+
+    def __init__(self, failure_code: str, detail: str, status_code: int = 422) -> None:
+        self.failure_code = failure_code
+        self.status_code = status_code
+        super().__init__(f"{failure_code}: {detail}")
+
+
 class RiskExceededError(DomainError):
     """风险超限"""
 

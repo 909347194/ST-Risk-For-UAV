@@ -1,0 +1,312 @@
+// 多机编队精确指派 — 纯函数，不碰 IO
+//
+// 用户一句话里可能同时说「几架」和「每架飞哪些点」：
+//   派两架无人机，一架依次巡航大昭寺、八廓街、罗布林卡，另一架飞到仙足岛。
+// 识别出机数 + 每架的点位分组后必须做两件事，否则用户会看到「派了四架」：
+//   ① 只把 N 架机交给分配器（库里 4 架 idle 不能全派）
+//   ② 按用户说的分组锁定 uav → 任务，不再让 CW/匈牙利重新分车
+//
+// 这里只做「算」：读库、拼报文、告警文案都在 NlIntentService。
+
+import type { UavRow } from './repositories/resource.repo';
+
+const CN_DIGIT: Record<string, number> = {
+  零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
+};
+
+/** 与 Python 分配器保持一致的优先级权重（distance × weight = 代价） */
+const PRIORITY_WEIGHT: Record<string, number> = {
+  low: 1.0,
+  medium: 1.5,
+  high: 2.0,
+  urgent: 3.0,
+};
+
+/** 中文数字（1–99）或阿拉伯数字 → number；解析不出返回 null */
+export function parseCount(raw: string): number | null {
+  if (/^\d+$/.test(raw)) return Number(raw);
+  if (raw === '十') return 10;
+  const m = raw.match(/^([一二两三四五六七八九])?十([一二三四五六七八九])?$/);
+  if (m) return (m[1] ? CN_DIGIT[m[1]] : 1) * 10 + (m[2] ? CN_DIGIT[m[2]] : 0);
+  if (raw.length === 1 && raw in CN_DIGIT) return CN_DIGIT[raw];
+  return null;
+}
+
+/**
+ * 从自然语言里抠「N 架 / N 台」的机数。
+ *
+ * 一句里可能出现多个「N 架」（「派两架，一架去 A，另一架去 B」），
+ * 这里取**第一个**：它是用户给的总机数；后面的「一架」是在分组里描述。
+ */
+export function uavCountInText(text: string): number | null {
+  const m = text.match(/(\d+|[零一二两三四五六七八九十]{1,3})\s*(?:架|台)/);
+  return m ? parseCount(m[1]) : null;
+}
+
+/** craft 序号归一：只接受 ≥1 的整数，其余（0/负数/小数/NaN）当没说 */
+export function normalizeCraft(raw: unknown): number | null {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+  if (!Number.isInteger(raw) || raw < 1) return null;
+  return raw;
+}
+
+/**
+ * 模型没给 craft 时的规则兜底：按「第 N 架 / 另一架 / 剩下那架」这类分组标记，
+ * 用**地名在原文里的位置**切分任务。
+ *
+ * 只在能切出 ≥2 架时才返回；否则返回 null（交给分配器）。
+ * 例：「…一架依次巡航 A、B、C，另一架飞到 D」→ [1,1,1,2]
+ */
+export function splitCraftsByText(text: string, places: string[]): number[] | null {
+  if (places.length < 2) return null;
+
+  const marks: Array<{ pos: number; craft: number }> = [];
+  const re =
+    /第\s*([一二两三四五六七八九十]{1,3}|\d{1,3})\s*(?:架|台)|([一二两三四五六七八九十]|\d{1,3})\s*号\s*机|另\s*(?:外)?\s*一?\s*(?:架|台)|剩\s*下|其\s*余|余\s*下/g;
+  let auto = 1;
+  for (const m of text.matchAll(re)) {
+    const explicit = parseCount(m[1] ?? m[2] ?? '');
+    // 「另一架 / 剩下的」= 上一架 +1；「第 N 架 / N 号机」直接指定
+    auto = explicit ?? auto + 1;
+    marks.push({ pos: m.index ?? 0, craft: auto });
+  }
+  if (marks.length === 0) return null;
+
+  const at = places.map((p) => text.indexOf(p));
+  if (at.some((i) => i < 0)) return null;
+
+  const crafts = at.map((pos) => {
+    let craft = 1;
+    for (const mk of marks) {
+      if (mk.pos < pos) craft = Math.max(craft, mk.craft);
+    }
+    return craft;
+  });
+  return new Set(crafts).size >= 2 ? crafts : null;
+}
+
+export interface CraftSlot {
+  /** 1 起的架号 */
+  craft: number;
+  /** 这一架的第一个任务点，用来挑离得最近的机 */
+  anchor: { x: number; y: number };
+}
+
+export interface FleetPick {
+  /** 实际参与本次任务的无人机（最多 size 架） */
+  picked: UavRow[];
+  /** 架号 → 无人机；没分组时为空 */
+  byCraft: Map<number, UavRow>;
+}
+
+function planarDist(uav: UavRow, p: { x: number; y: number }): number {
+  return Math.hypot(uav.position.x - p.x, uav.position.y - p.y);
+}
+
+/**
+ * 同距时的兜底顺序：电量高的先派（同样的路它能飞更久），再按 id 保证结果可复现。
+ * 只比 id 会让「所有机位重合 / 坐标缺失」的场景永远派 01、02、03。
+ */
+function preferUav(a: UavRow, b: UavRow): boolean {
+  if (a.battery !== b.battery) return a.battery > b.battery;
+  return a.id < b.id;
+}
+
+/**
+ * 没分组、只点名机数时挑机：**按就近**，不是取离重心最近的那几架。
+ *
+ * 贪心覆盖：每轮选「能让还没被覆盖的任务点的最近距离和降得最多」的那架，
+ * 相当于 k-median 的贪心解 —— 主城区的点会自然分给各自最近的机，
+ * 而不是全挤在离重心最近的 01/02 上。返回顺序即挑选顺序（越有用越靠前）。
+ */
+export function pickFleetByCoverage(
+  uavs: UavRow[],
+  size: number,
+  points: Array<{ x: number; y: number }>,
+): UavRow[] {
+  const limit = Math.max(1, Math.min(size, uavs.length));
+  const free = [...uavs];
+  const picked: UavRow[] = [];
+  // 每个任务点当前最近的取机距离；Infinity = 还没被任何已选机覆盖
+  const covered = points.map(() => Number.POSITIVE_INFINITY);
+
+  while (picked.length < limit && free.length > 0) {
+    let bestIdx = 0;
+    let bestGain = -1;
+    let bestSum = Number.POSITIVE_INFINITY;
+
+    for (let i = 0; i < free.length; i += 1) {
+      const cand = free[i];
+      let gain = 0;
+      let sum = 0;
+      for (let j = 0; j < points.length; j += 1) {
+        const d = planarDist(cand, points[j]);
+        sum += d;
+        if (covered[j] !== Number.POSITIVE_INFINITY) {
+          gain += Math.max(0, covered[j] - d);
+        }
+      }
+      if (i === 0) {
+        bestIdx = 0;
+        bestGain = gain;
+        bestSum = sum;
+        continue;
+      }
+      if (gain > bestGain + 1e-9) {
+        bestIdx = i;
+        bestGain = gain;
+        bestSum = sum;
+      } else if (gain > bestGain - 1e-9) {
+        // 覆盖收益打平：先比到所有任务的距离和，再比电量/id
+        const cur = free[bestIdx];
+        const tieBetter =
+          sum < bestSum - 1e-9 ||
+          (Math.abs(sum - bestSum) <= 1e-9 && preferUav(cand, cur));
+        if (tieBetter) {
+          bestIdx = i;
+          bestGain = Math.max(bestGain, gain);
+          bestSum = sum;
+        }
+      }
+    }
+
+    const chosen = free.splice(bestIdx, 1)[0];
+    picked.push(chosen);
+    points.forEach((p, j) => {
+      covered[j] = Math.min(covered[j], planarDist(chosen, p));
+    });
+  }
+
+  return picked;
+}
+
+/**
+ * 矩形最小代价指派（行数 ≤ 列数）：返回每行选中的列号。
+ * 用来把「第几架」整体分给无人机 —— 逐架贪心会让第一架先抢走第二架更近的机。
+ */
+function assignMinCost(cost: number[][]): number[] {
+  const n = cost.length;
+  const m = cost[0].length;
+  const INF = Number.POSITIVE_INFINITY;
+  const u = new Array<number>(n + 1).fill(0);
+  const v = new Array<number>(m + 1).fill(0);
+  const p = new Array<number>(m + 1).fill(0);
+  const way = new Array<number>(m + 1).fill(0);
+
+  for (let i = 1; i <= n; i += 1) {
+    p[0] = i;
+    let j0 = 0;
+    const minv = new Array<number>(m + 1).fill(INF);
+    const used = new Array<boolean>(m + 1).fill(false);
+    do {
+      used[j0] = true;
+      const i0 = p[j0];
+      let delta = INF;
+      let j1 = 0;
+      for (let j = 1; j <= m; j += 1) {
+        if (used[j]) continue;
+        const cur = cost[i0 - 1][j - 1] - u[i0] - v[j];
+        if (cur < minv[j]) {
+          minv[j] = cur;
+          way[j] = j0;
+        }
+        if (minv[j] < delta) {
+          delta = minv[j];
+          j1 = j;
+        }
+      }
+      for (let j = 0; j <= m; j += 1) {
+        if (used[j]) {
+          u[p[j]] += delta;
+          v[j] -= delta;
+        } else {
+          minv[j] -= delta;
+        }
+      }
+      j0 = j1;
+    } while (p[j0] !== 0);
+    do {
+      const j1 = way[j0];
+      p[j0] = p[j1];
+      j0 = j1;
+    } while (j0 !== 0);
+  }
+
+  const res = new Array<number>(n).fill(-1);
+  for (let j = 1; j <= m; j += 1) {
+    if (p[j] !== 0) res[p[j] - 1] = j - 1;
+  }
+  return res;
+}
+
+/**
+ * 按机数裁剪机队：点名的架数 N 才是这次要动的机，库里其余 idle 机不参与。
+ * 有分组时把「第几架」整体分给无人机，**总距离最小**（不是逐架贪心抢最近的）；
+ * 同距先比电量，再按 id 保证可复现。剩下的槽位按到全局锚点的距离补齐。
+ */
+export function pickFleet(
+  uavs: UavRow[],
+  size: number,
+  slots: CraftSlot[],
+  anchor: { x: number; y: number },
+): FleetPick {
+  const limit = Math.max(1, Math.min(size, uavs.length));
+  const free = [...uavs];
+  const picked: UavRow[] = [];
+  const byCraft = new Map<number, UavRow>();
+
+  const takeNearest = (target: { x: number; y: number }): UavRow | null => {
+    if (free.length === 0) return null;
+    let best = free[0];
+    for (const cand of free) {
+      const d = planarDist(cand, target);
+      const db = planarDist(best, target);
+      if (d < db - 1e-9 || (Math.abs(d - db) <= 1e-9 && preferUav(cand, best))) best = cand;
+    }
+    free.splice(free.indexOf(best), 1);
+    return best;
+  };
+
+  const activeSlots = slots.slice(0, limit);
+  if (activeSlots.length > 0) {
+    // 同距兜底：电量高的排前、编号小的排前 —— 用远小于 1 m 的惩罚项塞进代价里
+    const maxBattery = Math.max(...uavs.map((u) => u.battery), 1);
+    const cost = activeSlots.map((slot) =>
+      uavs.map(
+        (uav) =>
+          planarDist(uav, slot.anchor) +
+          (maxBattery - uav.battery) * 1e-7 +
+          uavs.indexOf(uav) * 1e-12,
+      ),
+    );
+    const assign = assignMinCost(cost);
+    activeSlots.forEach((slot, i) => {
+      const uav = uavs[assign[i]];
+      if (!uav) return;
+      byCraft.set(slot.craft, uav);
+      picked.push(uav);
+      free.splice(free.indexOf(uav), 1);
+    });
+  }
+
+  while (picked.length < limit) {
+    const chosen = takeNearest(anchor);
+    if (!chosen) break;
+    picked.push(chosen);
+  }
+
+  return { picked, byCraft };
+}
+
+/** 锁定指派的单条代价：欧氏距离 × 优先级权重（与 Python hungarian 口径一致） */
+export function pairCost(
+  uav: UavRow,
+  task: { position: { x: number; y: number; z: number }; priority: string },
+): number {
+  const d = Math.sqrt(
+    (uav.position.x - task.position.x) ** 2 +
+      (uav.position.y - task.position.y) ** 2 +
+      (uav.position.z - task.position.z) ** 2,
+  );
+  return d * (PRIORITY_WEIGHT[task.priority] ?? 1.0);
+}

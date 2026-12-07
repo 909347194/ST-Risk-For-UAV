@@ -1,4 +1,10 @@
-"""API v1 路由汇总"""
+"""API v1 路由汇总 —— 只暴露 6 大业务模块
+
+空域模型（airspace_*）与统筹求解都不单独开栏目：
+- 空域建模结果只落库，供本服务运算（`POST /paths/plan` 带 model_id）与
+  Node 读库给前端展示，没有对外 HTTP 接口。
+- 统筹求解并入 ⑤ 航线规划，路径 `POST /paths/solve`。
+"""
 
 from fastapi import APIRouter
 
@@ -16,9 +22,10 @@ api_v1_router = APIRouter()
 api_v1_router.include_router(common_router, tags=["公共"])
 
 # 6 大业务模块
-api_v1_router.include_router(uav_router,    prefix="/uavs",        tags=["① 无人机资源管理"])
-api_v1_router.include_router(adapt_router,  prefix="/adaptability", tags=["② 任务适配评估"])
-api_v1_router.include_router(risk_router,   prefix="/risk",         tags=["③ 飞行风险评估"])
-api_v1_router.include_router(alloc_router,  prefix="/tasks",        tags=["④ 任务分配"])
-api_v1_router.include_router(plan_router,   prefix="/paths",        tags=["⑤ 航线规划"])
-api_v1_router.include_router(monitor_router, prefix="/monitoring",  tags=["⑥ 飞行监控"])
+api_v1_router.include_router(uav_router,     prefix="/uavs",         tags=["① 无人机资源管理"])
+api_v1_router.include_router(adapt_router,   prefix="/adaptability", tags=["② 任务适配评估"])
+api_v1_router.include_router(risk_router,    prefix="/risk",         tags=["③ 飞行风险评估"])
+api_v1_router.include_router(alloc_router,   prefix="/tasks",        tags=["④ 任务分配"])
+# ⑤ 航线规划栏内含统筹求解（/paths/solve）
+api_v1_router.include_router(plan_router,    prefix="/paths",        tags=["⑤ 航线规划"])
+api_v1_router.include_router(monitor_router, prefix="/monitoring",   tags=["⑥ 飞行监控"])

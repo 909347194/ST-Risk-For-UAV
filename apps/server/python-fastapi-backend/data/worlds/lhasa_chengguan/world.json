@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "world_id": "lhasa_chengguan",
+  "name": "拉萨城关区（布达拉宫—八廓街—罗布林卡）",
+  "frame": {
+    "lon0": 91.04,
+    "lat0": 29.605,
+    "lat_ref": 29.6575,
+    "frame_hash": "adbf17db5922"
+  },
+  "contents": {
+    "region": "region.geojson",
+    "buildings": "building",
+    "dem": "dem.tif"
+  },
+  "elevation": {
+    "basis": "absolute_enu_z",
+    "source": "ASTER GDEM v3 (ASTGTMV003_N29E091)",
+    "range_m": [
+      3525,
+      5698
+    ]
+  },
+  "dataset_digest": "8b96d779841c",
+  "stats": {
+    "buildings": 10869,
+    "region_span_m": [
+      13059,
+      11610
+    ],
+    "height_field": "Height = h_new（层数×层高 / 高德瓦片推断，米，相对地面）"
+  },
+  "sources": {
+    "buildings": "D:/西藏/输出_v3/geojson/拉萨市_建筑轮廓_合并OSM+高德.geojson",
+    "dem": "D:/西藏/高程数据/ASTGTMV003_N29E091/ASTGTMV003_N29E091_dem.tif"
+  }
+}

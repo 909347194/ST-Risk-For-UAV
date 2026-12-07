@@ -1,12 +1,13 @@
 // 应用根模块
-// 2026-10-28：旧 AgentModule（agent.controller TODO 占位）已拆除，调度入口唯一 =
-// DispatchModule（POST /api/v1/dispatch + SSE 推流）。
+// 2026-10-28：旧 AgentModule（agent.controller TODO 占位）已拆除，调度入口 = DispatchModule
+// （POST /api/v1/dispatch + SSE 推流）；空域规划/自然语言意图走 AirspaceModule / NlIntentModule。
 
 import { Module } from '@nestjs/common';
-import { CommonModule } from '@/modules';
+import { AirspaceModule, CommonModule, NlIntentModule } from '@/modules';
+import { ClientsModule } from '@/clients';
 import { DispatchModule } from '@/api/dispatch.module';
 
 @Module({
-  imports: [CommonModule, DispatchModule],
+  imports: [ClientsModule, CommonModule, AirspaceModule, NlIntentModule, DispatchModule],
 })
 export class AppModule {}

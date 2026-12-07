@@ -1,0 +1,88 @@
+// 资源仓库 — 从 PostgreSQL 读可用无人机与充电站
+//
+// 坐标口径：uavs.position 是 geometry(PointZ,4326)，但本系统所有算法用的都是
+// **局部米制平面坐标**（与空域模型的 x/y 同源）。因此这里只取 ST_X/ST_Y/ST_Z
+// 的数值原样透传，不做 ST_Transform —— 库里存的就是算法坐标系下的值。
+
+import { Injectable, Logger } from '@nestjs/common';
+import { pgClient } from '@/db/engine';
+
+export interface UavRow {
+  id: string;
+  position: { x: number; y: number; z: number };
+  speed: number;
+  max_payload: number;
+  battery: number;
+  status: string;
+}
+
+export interface StationRow {
+  id: string;
+  position: { x: number; y: number; z: number };
+  power: number;
+  slots: number;
+}
+
+@Injectable()
+export class ResourceRepo {
+  private readonly logger = new Logger(ResourceRepo.name);
+
+  /** 可用无人机候选池（当前：status='idle' 全部） */
+  async findCandidateUavs(): Promise<UavRow[]> {
+    try {
+      const rows = (await pgClient`
+        SELECT id,
+               ST_X(position) AS x,
+               ST_Y(position) AS y,
+               COALESCE(ST_Z(position), 0) AS z,
+               speed, max_payload, battery, status
+        FROM uavs
+        WHERE status = 'idle'
+        ORDER BY id
+      `) as unknown as Record<string, unknown>[];
+      return rows.map((r) => ({
+        id: String(r.id),
+        position: {
+          x: Number(r.x),
+          y: Number(r.y),
+          z: Number(r.z ?? 0),
+        },
+        speed: Number(r.speed),
+        max_payload: Number(r.max_payload),
+        battery: Number(r.battery),
+        status: String(r.status),
+      }));
+    } catch (err) {
+      this.logger.warn(`读 uavs 失败，返回空池: ${(err as Error).message}`);
+      return [];
+    }
+  }
+
+  /** 充电站列表；表未建时返回空数组（不抛错，交给 service 记 warning） */
+  async findStations(): Promise<StationRow[]> {
+    try {
+      const exists = (await pgClient`
+        SELECT to_regclass('public.charging_stations') IS NOT NULL AS ok
+      `) as unknown as { ok: boolean }[];
+      if (!exists[0]?.ok) return [];
+
+      const rows = (await pgClient`
+        SELECT id,
+               ST_X(position) AS x,
+               ST_Y(position) AS y,
+               COALESCE(ST_Z(position), 0) AS z,
+               power, slots
+        FROM charging_stations
+      `) as unknown as Record<string, unknown>[];
+      return rows.map((r) => ({
+        id: String(r.id),
+        position: { x: Number(r.x), y: Number(r.y), z: Number(r.z ?? 0) },
+        power: Number(r.power),
+        slots: Number(r.slots ?? 1),
+      }));
+    } catch (err) {
+      this.logger.warn(`读 charging_stations 失败，返回空: ${(err as Error).message}`);
+      return [];
+    }
+  }
+}

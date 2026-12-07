@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "mission_id": "lhasa_chengguan_demo",
+  "world_id": "lhasa_chengguan",
+  "frame_hash": "adbf17db5922",
+  "current_time": 0.0,
+  "time_base": "relative_s",
+  "z_basis": "absolute_enu_z",
+  "instruction": "派三架无人机去布达拉宫、大昭寺、罗布林卡、色拉寺巡检，最后回最近的机巢，2秒内出结果",
+  "scenario": {},
+  "solver": {
+    "algorithm": "cw"
+  },
+  "problem": {
+    "default_service_time": 120.0
+  },
+  "cost": {
+    "model": "vertical_section",
+    "cruise_agl_m": 30.0
+  }
+}

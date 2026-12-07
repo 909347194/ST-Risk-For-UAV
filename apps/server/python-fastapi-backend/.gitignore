@@ -1,0 +1,17 @@
+# 本地验证脚本默认不入库
+scripts/*
+# 例外：README 引用、需要随仓库分发的脚本
+!scripts/e2e_node_live.py
+!scripts/build_airspace_lhasa.py
+!scripts/e2e_airspace_plan.py
+!scripts/e2e_nl_allocate.py
+!scripts/seed_pois_lhasa.py
+!scripts/seed_uavs_lhasa.py
+# 例外：拉萨数据目录的构建/联调脚本（README 引用）
+!scripts/build_world_lhasa.py
+!scripts/run_lhasa_pipeline.py
+
+# 数据目录：世界与结果由脚本重建，不入库（建筑 9.8 MB / DEM 0.5 MB / run.json 每次刷新）
+data/worlds/*/building/
+data/worlds/*/*.tif
+data/results/

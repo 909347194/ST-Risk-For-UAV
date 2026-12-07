@@ -3,3 +3,5 @@
 // 调度能力统一走 api/dispatch.module（PlannerOrchestrator + DispatchRepository）。
 
 export { CommonModule } from './common/common.module';
+export { AirspaceModule } from './airspace/airspace.module';
+export { NlIntentModule } from './nl-intent/nl-intent.module';
