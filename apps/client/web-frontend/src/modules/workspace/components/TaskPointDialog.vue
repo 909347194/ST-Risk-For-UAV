@@ -1,6 +1,8 @@
 <template>
   <!--
-    任务点补充弹框：自然语言里没识别到位置 / 高度时弹出。
+    任务点补充弹框：只在**位置**没识别到时弹出。
+    飞行高度用句子里的高度或当前巡航高度，终点高度由后端按建筑关系判定，
+    这里不再让用户逐个/统一填高度。
     正在地图选点（clarify.pickingKey 有值）时整块让位，把地图完全交给用户点。
   -->
   <div v-if="clarify.open && !clarify.pickingKey" class="overlay">
@@ -8,26 +10,12 @@
       <div class="dialog-head">
         <div>
           <div class="dialog-title">补充任务点</div>
-          <div class="dialog-sub">{{ clarify.reason || '确认每个任务点的位置和巡航高度后再执行（终点高度按楼顶/空地自动定）' }}</div>
+          <div class="dialog-sub">{{ clarify.reason || '确认每个任务点的位置后再执行（飞行高度按当前巡航高度，终点高度按楼顶/空地自动定）' }}</div>
         </div>
         <button class="icon-btn" title="关闭" @click="mission.clarifyCancel()">×</button>
       </div>
 
       <div class="dialog-body">
-        <div class="bulk">
-          <span class="bulk-label">统一巡航高度</span>
-          <input
-            v-model.number="bulkAlt"
-            class="input mono bulk-input"
-            type="number"
-            :min="ALT_MIN"
-            :max="ALT_MAX"
-            step="5"
-          />
-          <span class="unit">m</span>
-          <button class="btn" @click="applyAll">应用到全部</button>
-          <span class="bulk-hint">{{ ALT_MIN }}–{{ ALT_MAX }} m（规划真高带）</span>
-        </div>
 
         <div class="rows">
           <div v-for="(row, index) in clarify.rows" :key="row.key" class="row-card">
@@ -68,18 +56,6 @@
                   @input="setCoord(row, 'lat', $event)"
                 />
               </div>
-              <div class="field">
-                <label>巡航高度 (m)</label>
-                <input
-                  class="input mono"
-                  type="number"
-                  :min="ALT_MIN"
-                  :max="ALT_MAX"
-                  step="1"
-                  :value="row.alt"
-                  @input="setAlt(row, $event)"
-                />
-              </div>
               <button class="btn pick" :class="{ on: row.lon !== null && row.lat !== null }" @click="mission.clarifyPick(row.key)">
                 {{ row.lon === null || row.lat === null ? '地图选点' : '重选位置' }}
               </button>
@@ -112,47 +88,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed } from 'vue';
 import { useMissionStore, type ClarifyRow } from '../stores/mission';
-
-const ALT_MIN = 10;
-const ALT_MAX = 120;
 
 const mission = useMissionStore();
 const clarify = mission.clarify;
 
-const bulkAlt = ref(mission.draft.flightAltitude);
-
-watch(
-  () => clarify.open,
-  (open) => {
-    if (open) bulkAlt.value = clarify.rows[0]?.alt ?? mission.draft.flightAltitude;
-  },
-);
-
-/** 位置齐全 + 高度在真高带内，才能提交 */
+/** 位置齐全才能提交（高度不再在这里定） */
 const complete = computed(() =>
   clarify.rows.length > 0 &&
-  clarify.rows.every(
-    (row) =>
-      row.lon !== null &&
-      row.lat !== null &&
-      Number.isFinite(row.alt) &&
-      row.alt >= ALT_MIN &&
-      row.alt <= ALT_MAX,
-  ),
+  clarify.rows.every((row) => row.lon !== null && row.lat !== null),
 );
-
-function clampAlt(value: number): number {
-  return Math.max(ALT_MIN, Math.min(ALT_MAX, Math.round(value)));
-}
-
-function applyAll() {
-  const alt = Number(bulkAlt.value);
-  if (!Number.isFinite(alt)) return;
-  for (const row of clarify.rows) row.alt = clampAlt(alt);
-  bulkAlt.value = clampAlt(alt);
-}
 
 function numOrNull(event: Event): number | null {
   const raw = (event.target as HTMLInputElement).value.trim();
@@ -165,11 +111,6 @@ function setCoord(row: ClarifyRow, key: 'lon' | 'lat', event: Event) {
   row[key] = numOrNull(event);
   // 用户手改过坐标，就不再算「解析识别出来的位置」
   row.fromParse = false;
-}
-
-function setAlt(row: ClarifyRow, event: Event) {
-  const value = numOrNull(event);
-  row.alt = value === null ? Number.NaN : value;
 }
 </script>
 
@@ -236,34 +177,6 @@ function setAlt(row: ClarifyRow, event: Event) {
   gap: 10px;
   overflow-y: auto;
 }
-.bulk {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: 10px;
-  background: var(--panel-soft);
-  border: 1px solid var(--line);
-  flex-wrap: wrap;
-}
-.bulk-label {
-  font-size: 11px;
-  color: var(--text-2);
-}
-.bulk-input {
-  width: 78px;
-  height: 28px;
-}
-.unit {
-  font-size: 11px;
-  color: var(--muted);
-  margin-left: -4px;
-}
-.bulk-hint {
-  font-size: 10px;
-  color: var(--muted);
-  margin-left: auto;
-}
 .rows {
   display: flex;
   flex-direction: column;
@@ -301,7 +214,7 @@ function setAlt(row: ClarifyRow, event: Event) {
 }
 .row-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr 84px 88px;
+  grid-template-columns: 1fr 1fr 88px;
   gap: 8px;
   align-items: end;
 }

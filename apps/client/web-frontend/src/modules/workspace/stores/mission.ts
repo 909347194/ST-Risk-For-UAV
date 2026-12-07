@@ -597,10 +597,12 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     clarify.submitting = false;
     busy.value = '';
 
-    const chain = parsed.tasks
-      .map((task, i) => `${i + 1}.${task.name}（${parsed.request.tasks[i]?.position.z ?? alt} m）`)
-      .join(' ');
-    session.pushMessage('assistant', `已按你确认的任务点执行：${chain}`, 'info');
+    const chain = parsed.tasks.map((task, i) => `${i + 1}.${task.name}`).join(' ');
+    session.pushMessage(
+      'assistant',
+      `已按你确认的任务点执行：${chain}（巡航 ${alt} m；终点高度按楼顶/空地自动定）`,
+      'info',
+    );
 
     // 执行阶段单独兜：弹框已关，失败必须落到对话里，不能塞进看不到的 clarify.error
     try {
@@ -913,10 +915,10 @@ export const useMissionStore = defineStore('workspace-mission', () => {
   }
 
   /**
-   * 解析结果分流：位置/高度缺了先弹框问，齐了直接执行。
-   * 高度按「这一句有没有说」判断，不说就每次问——句子里没给高度就是没识别到，
-   * 不能用上一轮确认过的值默默顶替（否则用户看到的就是「派任务直接跑掉，没弹框」）。
-   * 弹框里的高度会预填上次用的值，改都不改直接确认也只要一次点击。
+   * 解析结果分流：**只在位置缺失时**弹框补点，齐了直接执行。
+   * 飞行高度不在这里确认——句子里没说就沿用当前巡航高度（draft.flightAltitude），
+   * 终点高度由后端按「楼顶 + 10 m / 空地 10 m」判定；再让用户填统一高度只会
+   * 把它又变成终点高度，和自动判定打架。
    */
   async function handleParsed(text: string, parsed: ParseResult) {
     const session = useSessionStore();
@@ -925,21 +927,15 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     const rows = rowsFromParse(parsed, alt);
 
     const missingPos = rows.some((row) => row.lon === null || row.lat === null);
-    const missingAlt = recognized === null;
     const noTask = parsed.tasks.length === 0;
 
-    if (missingPos || missingAlt || noTask) {
-      const missing: string[] = [];
-      if (noTask || missingPos) missing.push('任务点位置');
-      if (missingAlt) missing.push('飞行高度');
+    if (missingPos || noTask) {
       openClarify({
         instruction: text,
         rows,
         reason: noTask
           ? '这句话里没说清要去哪，请在地图上点出任务点'
-          : missingPos
-            ? `没识别到${missing.join('和')}`
-            : `这句话里没说飞行高度，确认一下每个任务点的巡航高度（默认 ${alt} m；终点高度会按楼顶/空地自动定）`,
+          : '没识别到任务点位置，请在地图上点出或填经纬度',
         parsed,
       });
       const list = rows
@@ -948,10 +944,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       session.pushMessage(
         'assistant',
         noTask
-          ? '这句话里没有可落地的任务点：请在弹框里点出位置、填好高度，我再继续。'
-          : missingPos
-            ? `识别到 ${rows.length} 个任务点：${list}。还缺${missing.join('和')}，请在弹框里确认后执行。`
-            : `识别到 ${rows.length} 个任务点：${list}。请确认每个点的飞行高度（已预填 ${alt} m，可直接确认）。`,
+          ? '这句话里没有可落地的任务点：请在弹框里点出位置，我再继续。'
+          : `识别到 ${rows.length} 个任务点：${list}。还缺任务点位置，请在弹框里确认后执行。`,
         'info',
       );
       return;
