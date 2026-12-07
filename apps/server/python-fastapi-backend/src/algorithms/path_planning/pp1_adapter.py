@@ -4,8 +4,10 @@
 而本服务的入参是"起终点 + 一组圆形障碍 + 可选 bounds"。适配层负责两者之间的翻译：
 
 ① **区域**：``bounds`` 优先，否则取起终点与障碍的包络外扩 50 m，写成临时 ``region.geojson``；
-② **障碍**：每个圆写成外接 12 边形建筑，``Height`` 取 500 m（远高于 120 m 的飞行带上限）
-   ⇒ 库只能绕飞、不能越过，与本服务"圆形障碍是 2D 阻挡"的既有语义一致；
+② **障碍**：每个圆写成外接 12 边形建筑，``Height`` 取圆的顶高（``Obstacle.center.z``，
+   即建筑高度）：库按 3D 棱柱判定，航线可以从**低于飞行高度的楼顶上方**通过。
+   没带顶高的圆（``z<=0``）写 500 m（远高于 120 m 的飞行带上限）⇒ 退化成
+   "圆形障碍是 2D 阻挡、只能绕飞"的旧语义；
 ③ **求解**：``create_context(field_mode=on_demand)`` + ``ctx.plan(...)``。
 
 按库文档（v0.4.0）对齐的四条口径：
@@ -15,6 +17,8 @@
 * **高度只有绝对 z**：请求 ``z > 0`` 原样当绝对高程传，落在飞行带外由库报
   ``out_of_flight_band``（不静默抬高）；``z <= 0`` 视为"未指定"，用 30 m 真高
   （``with_dem=False`` ⇒ 地面 0 ⇒ 绝对 z = 真高）。
+* **终点另有判定**（见 ``_goal_z``）：终点落在建筑内 ⇒ 楼顶 + 10 m（显式更高的
+  高度保留）；落在空地 ⇒ 未给高度时 10 m（飞行带下限），给了就按给的飞。
 * **``ctx`` 一次、``plan`` 每段一次**：``ctx`` 按"区域 + 障碍 + 参数"缓存复用
   （``_CTX_CACHE_SIZE`` 条，LRU）；参数在建 ``ctx`` 时固定，请求期不能换。
 * **`trajectory is None` 是降级不是失败**：标 ``degraded``，``duration_s`` 不可信。
@@ -37,14 +41,15 @@ from pathlib import Path
 
 import path_planning1 as pp1
 
-from src.algorithms.path_planning._common import validate_bounds
+from src.algorithms.path_planning._common import GOAL_ROOF_CLEARANCE_M, validate_bounds
 from src.domain.exceptions import PathPlanningInfeasible
 from src.domain.models import Obstacle, Position, Waypoint
 from src.utils.config import get_settings
 
 #: 圆形障碍写成建筑时的多边形边数（12 边形与圆的面积误差 < 2.5%）
 _POLY_SIDES = 12
-#: 障碍"无限高"：高于库的 120 m 飞行带上限即可，绕不过就只能绕飞
+#: 障碍**没有**顶高信息时的保底高度：高于库的 120 m 飞行带上限 ⇒ 只能绕飞、不能越过
+#: （有顶高时按真实值写，库按 3D 棱柱判定，航线可从楼顶上方通过）
 _OBSTACLE_HEIGHT_M = 500.0
 #: 无障碍时也要有建筑（库拒绝"一栋楼都没有"的世界），放一个区域外的 2 m 小块
 _DUMMY_BUILDING_SIZE_M = 2.0
@@ -55,6 +60,8 @@ _ANCHOR_LAT = 39.90
 _MAX_WAYPOINTS = 120
 #: 请求 z <= 0（未指定高度）时用的巡航真高，会被夹进飞行带
 _DEFAULT_AGL_M = 30.0
+#: 终点在空地、且调用方没给高度时的默认真高（米）—— 与库的飞行带下限对齐
+_DEFAULT_GOAL_AGL_M = 10.0
 #: 复用的 ctx 条数。ctx 里只有小窗口栅格，8 条足够覆盖并发请求
 _CTX_CACHE_SIZE = 8
 #: 合成世界目录的根（按缓存键分目录，跨请求复用）
@@ -197,6 +204,13 @@ _UNION_THRESHOLD = 64
 _UNION_QUAD_SEGS = 4
 
 
+def _obstacle_height(obs: Obstacle) -> float:
+    """障碍顶高：有真实高度用真实值（库按 3D 棱柱判定，可从楼顶上方通过）；
+    没有高度信息则用保底值，退化成"只能绕飞、不能越过"的旧语义。"""
+    top = float(obs.center.z or 0.0)
+    return top if top > 0.0 else _OBSTACLE_HEIGHT_M
+
+
 def _circle_rings(obstacles: list[Obstacle]) -> list[list[tuple[float, float]]]:
     """圆形障碍 → 多边形环（默认逐圆 12 边形）"""
     rings = []
@@ -209,33 +223,45 @@ def _circle_rings(obstacles: list[Obstacle]) -> list[list[tuple[float, float]]]:
     return rings
 
 
-def _obstacle_rings(obstacles: list[Obstacle]) -> list[list[tuple[float, float]]]:
-    """圆形障碍 → 多边形环；数量大时先求并集，把同楼/相邻的圆合成一块
+def _obstacle_prisms(
+    obstacles: list[Obstacle],
+) -> list[tuple[list[tuple[float, float]], float]]:
+    """圆形障碍 → ``[(多边形环, 顶高)]``；数量大时先求并集，把同楼/相邻的圆合成一块
 
     并集只取外环：圆围成一圈时中间的空洞会被填上——保守方向，宁可多绕。
+    并集**按顶高分档**做：同一片里 30 m 的楼若和 100 m 的楼合成一个实体，
+    矮楼就再也飞不过去了。同一栋楼的圆顶高相同，天然落在同一档里。
     """
     if len(obstacles) <= _UNION_THRESHOLD:
-        return _circle_rings(obstacles)
+        return [(ring, _obstacle_height(o))
+                for ring, o in zip(_circle_rings(obstacles), obstacles)]
 
     try:
         from shapely.geometry import Point
         from shapely.ops import unary_union
 
-        merged = unary_union([
-            Point(o.center.x, o.center.y).buffer(o.radius, quad_segs=_UNION_QUAD_SEGS)
-            for o in obstacles
-        ])
-        parts = list(getattr(merged, "geoms", [merged]))
-        rings = [
-            [(float(x), float(y)) for x, y in part.exterior.coords]
-            for part in parts
-            if not part.is_empty and part.exterior is not None
-        ]
-        if rings:
-            return rings
+        groups: dict[float, list[Obstacle]] = {}
+        for obs in obstacles:
+            groups.setdefault(round(_obstacle_height(obs), 1), []).append(obs)
+
+        prisms: list[tuple[list[tuple[float, float]], float]] = []
+        for height, group in groups.items():
+            merged = unary_union([
+                Point(o.center.x, o.center.y).buffer(o.radius, quad_segs=_UNION_QUAD_SEGS)
+                for o in group
+            ])
+            for part in getattr(merged, "geoms", [merged]):
+                if part.is_empty or part.exterior is None:
+                    continue
+                prisms.append(
+                    ([(float(x), float(y)) for x, y in part.exterior.coords], height)
+                )
+        if prisms:
+            return prisms
     except (ValueError, TypeError, AttributeError):
         pass                                    # shapely 不可用/几何异常 → 退回逐圆
-    return _circle_rings(obstacles)
+    return [(ring, _obstacle_height(o))
+            for ring, o in zip(_circle_rings(obstacles), obstacles)]
 
 
 def _write_world(root: Path, region: tuple[float, float, float, float],
@@ -258,11 +284,11 @@ def _write_world(root: Path, region: tuple[float, float, float, float],
     features = [
         {
             "type": "Feature",
-            "properties": {"Height": _OBSTACLE_HEIGHT_M, "id": f"obstacle-{i}"},
+            "properties": {"Height": height, "id": f"obstacle-{i}"},
             "geometry": {"type": "Polygon",
                          "coordinates": [[list(_FRAME.to_lonlat(x, y)) for x, y in ring_pts]]},
         }
-        for i, ring_pts in enumerate(_obstacle_rings(obstacles))
+        for i, (ring_pts, height) in enumerate(_obstacle_prisms(obstacles))
     ]
 
     if not features:
@@ -303,7 +329,9 @@ def _cache_key(region: tuple[float, float, float, float], obstacles: list[Obstac
     payload = {
         "region": [round(v, 3) for v in region],
         "obstacles": sorted(
-            (round(o.center.x, 3), round(o.center.y, 3), round(o.radius, 3))
+            # 高度必须进键：顶高变了库里的棱柱就变了，命中旧 ctx 会按旧高度判定
+            (round(o.center.x, 3), round(o.center.y, 3), round(o.radius, 3),
+             round(float(o.center.z or 0.0), 3))
             for o in obstacles
         ),
         "params": params,
@@ -371,6 +399,38 @@ def clear_cache() -> None:
 
 
 # ── z 与结果 ──────────────────────────────────────────────
+
+def _goal_roof(goal: Position, obstacles: list[Obstacle]) -> float:
+    """覆盖终点的最高建筑顶高（米）；0 表示终点在空地或障碍没带高度信息"""
+    roof = 0.0
+    for obs in obstacles:
+        if math.hypot(goal.x - obs.center.x, goal.y - obs.center.y) <= obs.radius:
+            roof = max(roof, float(obs.center.z or 0.0))
+    return roof
+
+
+def _goal_z(goal: Position, obstacles: list[Obstacle],
+            band: tuple[float, float]) -> float:
+    """终点高度判定 —— 本服务的口径是"终点可以被楼挡住，但不许撞楼"：
+
+    * 终点落在建筑内 ⇒ 抬到**楼顶 + 10 m**。显式给了更高高度就保留；
+      给了更低高度也抬上来——终点在楼体内时按原高度飞就是撞楼，
+      库会直接以 ``start_or_goal_blocked`` 拒绝，抬升是唯一能到达的方式。
+    * 终点在空地 ⇒ 调用方给了高度原样用；没给就取 **10 m**（库的飞行带下限），
+      并夹进调用方自定义的飞行带，免得"默认值"反被当成调用方口径错误报 400。
+
+    注意楼顶 + 10 m 不夹飞行带：楼高超过飞行带上限就该报 ``out_of_flight_band``，
+    静默压低等于把"这栋楼飞不过去"藏起来。
+    """
+    requested = float(goal.z or 0.0)
+    roof = _goal_roof(goal, obstacles)
+    if roof > 0.0:
+        return max(requested, roof + GOAL_ROOF_CLEARANCE_M)
+    if requested > 0.0:
+        return requested
+    lo, hi = band
+    return min(max(_DEFAULT_GOAL_AGL_M, lo), hi)
+
 
 def _abs_z(z: float | None, band: tuple[float, float]) -> float:
     """请求 z → 库要的绝对 z
@@ -477,7 +537,7 @@ def pp1_plan(
             (start.x - ox, start.y - oy),
             (goal.x - ox, goal.y - oy),
             _abs_z(start.z, band),
-            goal_z_m=_abs_z(goal.z, band),
+            goal_z_m=_goal_z(goal, obstacles, band),
         )
 
     if not res.ok:

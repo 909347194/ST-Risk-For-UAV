@@ -42,7 +42,8 @@ export interface PlanOut {
   circleCount: number;
   boundsLocal: { x_min: number; x_max: number; y_min: number; y_max: number };
   start: { x: number; y: number; lon: number; lat: number };
-  goal: { x: number; y: number; lon: number; lat: number };
+  /** z = 实际执行的终点高度（楼内已抬到楼顶 + 10 m，空地未给高度为 10 m） */
+  goal: { x: number; y: number; z: number; lon: number; lat: number };
   plan: {
     uavId: string;
     taskId: string;
@@ -128,6 +129,17 @@ export class AirspaceService {
       y_max: Math.max(start.y, goal.y) + margin,
     };
 
+    // 终点判定：任务点（POI 质心）常落在建筑足迹内，终点高度必须过楼顶，否则
+    // 规划器会以 start_or_goal_blocked 直接拒绝。这里按库里的**真实足迹**查一次，
+    // 不受 flightAltitude 高度切片影响（低于巡航高度的楼也要算）；与 Python 侧同口径：
+    // 楼内 → max(调用方高度, 楼顶 + 10 m)；空地 → 保留调用方高度（没给则 Python 兜底 10 m）。
+    const goalRoof = Math.max(0, (await this.repo.clearance(
+      input.modelId, input.goal.lon, input.goal.lat,
+    ))?.clearance_m ?? 0);
+    const goalAlt = goalRoof > 0
+      ? Math.max(input.goal.alt || 0, goalRoof + 10)
+      : (input.goal.alt || 0);
+
     const circles = await this.repo.circles(
       input.modelId,
       { xMin: bounds.x_min, xMax: bounds.x_max, yMin: bounds.y_min, yMax: bounds.y_max },
@@ -145,7 +157,7 @@ export class AirspaceService {
       uav_id: input.uavId,
       task_id: input.taskId,
       start: { x: start.x, y: start.y, z: input.start.alt },
-      goal: { x: goal.x, y: goal.y, z: input.goal.alt },
+      goal: { x: goal.x, y: goal.y, z: goalAlt },
       obstacles: circles.map((c) => ({
         center: { x: c.cx, y: c.cy, z: c.height_m },
         radius: c.r * input.radiusScale,
@@ -179,7 +191,12 @@ export class AirspaceService {
       circleCount: circles.length,
       boundsLocal: bounds,
       start: { ...start, lon: input.start.lon, lat: input.start.lat },
-      goal: { ...goal, lon: input.goal.lon, lat: input.goal.lat },
+      goal: {
+        ...goal,
+        z: result.plan.waypoints[result.plan.waypoints.length - 1]?.position.z ?? goalAlt,
+        lon: input.goal.lon,
+        lat: input.goal.lat,
+      },
       plan: {
         uavId: result.plan.uav_id,
         taskId: result.plan.task_id,

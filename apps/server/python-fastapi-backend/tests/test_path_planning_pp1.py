@@ -7,9 +7,11 @@
 - ``ctx`` 按"区域 + 障碍 + 参数"复用，不是每请求新建。
 """
 
+import pytest
 from fastapi.testclient import TestClient
 
 from src.algorithms.path_planning import pp1_adapter
+from src.domain.models import Obstacle, Position, Waypoint
 from src.main import app
 
 client = TestClient(app, raise_server_exceptions=False)
@@ -152,3 +154,58 @@ def test_service_marks_degraded_when_trajectory_missing(monkeypatch):
     assert plan.degraded is True
     assert plan.total_distance == 100.0
     assert plan.estimated_time == 10.0       # 100 m / 10 m/s，仅降级时允许这样估
+
+
+# ── 终点高度判定 ────────────────────────────────────────
+
+def test_goal_altitude_rules_unit():
+    """楼内 → 楼顶 + 10（显式低高度也抬上来）；空地 → 未给高度用 10，给了就保留"""
+    band = (10.0, 120.0)
+    roofed = [Obstacle(center=Position(x=100, y=0, z=30), radius=10)]
+
+    assert pp1_adapter._goal_z(Position(x=100, y=0, z=0), roofed, band) == 40.0
+    assert pp1_adapter._goal_z(Position(x=100, y=0, z=20), roofed, band) == 40.0
+    assert pp1_adapter._goal_z(Position(x=100, y=0, z=80), roofed, band) == 80.0
+
+    assert pp1_adapter._goal_z(Position(x=100, y=0, z=0), [], band) == 10.0
+    assert pp1_adapter._goal_z(Position(x=100, y=0, z=50), [], band) == 50.0
+
+
+def test_goal_altitude_default_follows_custom_flight_band():
+    """空地默认 10 m 要夹进调用方自定义的飞行带，免得默认值反被当成 400"""
+    assert pp1_adapter._goal_z(Position(x=0, y=0), [], (20.0, 60.0)) == 20.0
+
+
+def test_goal_inside_building_is_lifted_above_roof():
+    """终点落在建筑内 → 抬到楼顶 + 10 m，航段能规划通（不再 start_or_goal_blocked）"""
+    resp = client.post(URL, json=_payload(
+        goal={"x": 120.0, "y": 0.0, "z": 0.0},
+        obstacles=[{"center": {"x": 120.0, "y": 0.0, "z": 30.0}, "radius": 12.0}],
+    ))
+
+    assert resp.status_code == 200, resp.text
+    waypoints = resp.json()["plan"]["waypoints"]
+    assert waypoints[-1]["position"]["z"] == pytest.approx(40.0, abs=0.5)
+    assert waypoints[-1]["position"]["x"] == pytest.approx(120.0, abs=0.5)
+
+
+def test_goal_on_open_ground_defaults_to_10m():
+    """终点在空地、没给高度 → 10 m（飞行带下限），不再沿用起点的 30 m 巡航真高"""
+    resp = client.post(URL, json=_payload(obstacles=[]))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["plan"]["waypoints"][-1]["position"]["z"] == pytest.approx(10.0, abs=0.5)
+
+
+def test_is_path_clear_is_three_dimensional():
+    """带顶高的障碍可以飞越：同一平面上高过楼顶不穿楼，低于楼顶算穿楼"""
+    from src.algorithms.path_planning.clearance import is_path_clear
+
+    obstacle = Obstacle(center=Position(x=30, y=0, z=20), radius=5)
+    above = [Waypoint(position=Position(x=0, y=0, z=40), arrival_time=0),
+             Waypoint(position=Position(x=60, y=0, z=40), arrival_time=0)]
+    below = [Waypoint(position=Position(x=0, y=0, z=10), arrival_time=0),
+             Waypoint(position=Position(x=60, y=0, z=10), arrival_time=0)]
+
+    assert is_path_clear(above, [obstacle])
+    assert not is_path_clear(below, [obstacle])

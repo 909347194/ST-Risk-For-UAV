@@ -143,6 +143,29 @@ class AirspaceDbRepository:
             return {}
         return dict(row)
 
+    async def roof_at_local(self, model_id: str, x: float, y: float) -> float:
+        """局部米制点位上的建筑顶高（0 = 空地）
+
+        用**真实足迹**判，不走 `airspace_obstacle_circles`：规划用的圆按
+        `flight_altitude` 切过高度，低于巡航高度的楼不在圆表里，拿圆判定会把
+        "终点在楼内"误判成空地。
+        """
+        async with self._session_factory() as session:
+            row = (await session.execute(text("""
+                SELECT COALESCE(MAX(o.height_m), 0.0) AS roof_m
+                FROM airspace_obstacles o
+                JOIN airspace_models m ON m.id = o.model_id
+                WHERE o.model_id = :mid
+                  AND ST_Intersects(
+                        o.footprint,
+                        ST_Transform(
+                            ST_SetSRID(ST_MakePoint(m.origin_x + :x, m.origin_y + :y), m.srid),
+                            4326
+                        )
+                  )
+            """), {"mid": model_id, "x": x, "y": y})).mappings().first()
+        return float(row["roof_m"]) if row else 0.0
+
     # ── 映射 ──────────────────────────────────────────
 
     @staticmethod

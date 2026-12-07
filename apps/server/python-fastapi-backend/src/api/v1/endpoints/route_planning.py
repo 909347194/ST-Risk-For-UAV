@@ -11,6 +11,7 @@ import time
 
 from fastapi import APIRouter, HTTPException
 
+from src.algorithms.path_planning._common import GOAL_ROOF_CLEARANCE_M
 from src.api.v1.endpoints._persist import result_repo
 from src.domain.exceptions import AlgorithmNotFoundError, PathPlanningInfeasible
 from src.domain.models import Obstacle
@@ -54,17 +55,35 @@ async def _obstacles_from_model(req: PlanRequest) -> tuple[list[Obstacle], dict[
     return airspace_service.circles_to_obstacles(rows), bounds
 
 
+async def _goal_roof_from_model(req: PlanRequest) -> float:
+    """终点处的建筑顶高（米，0 = 空地）
+
+    按**真实足迹**查，不走规划用的障碍圆：圆按 `flight_altitude` 切过高度，
+    低于巡航高度的楼根本不在圆表里，用圆判会把"终点在楼内"误判成空地。
+    """
+    repo = get_airspace_repository()
+    if repo is None:
+        return 0.0
+    return await repo.roof_at_local(req.model_id, req.goal.x, req.goal.y)
+
+
 @router.post("/plan", response_model=PlanResponse)
 async def plan_path(req: PlanRequest) -> PlanResponse:
     """提交航线规划请求
 
     带 `model_id` 时读库里的空域模型（保守圆覆盖 + 高度切片）：
-    低于 `flight_altitude` 的建筑不构成障碍。
+    低于 `flight_altitude` 的建筑不构成障碍。终点落在建筑内时抬到楼顶 + 10 m。
     """
     obstacles = req.obstacles
     bounds = req.bounds
+    goal = req.goal
     if req.model_id:
         obstacles, bounds = await _obstacles_from_model(req)
+        roof = await _goal_roof_from_model(req)
+        if roof > 0.0:
+            goal = req.goal.model_copy(
+                update={"z": max(req.goal.z, roof + GOAL_ROOF_CLEARANCE_M)}
+            )
 
     started = time.perf_counter()
     try:
@@ -74,7 +93,7 @@ async def plan_path(req: PlanRequest) -> PlanResponse:
             uav_id=req.uav_id,
             task_id=req.task_id,
             start=req.start,
-            goal=req.goal,
+            goal=goal,
             obstacles=obstacles,
             speed=req.speed,
             algorithm=req.algorithm,
@@ -95,8 +114,9 @@ async def plan_path(req: PlanRequest) -> PlanResponse:
             detail=(
                 f"规划失败：在 {len(obstacles)} 个障碍物（飞行高度 "
                 f"{req.flight_altitude} m）下找不到无碰撞通路。"
-                "常见原因：起点/终点落在建筑内，或包络被建筑完全隔断。"
-                "请把起终点移到净空为 0 的位置，或提高 flight_altitude。"
+                "常见原因：起点落在建筑内，或包络被建筑完全隔断。"
+                "终点在建筑内会自动抬到楼顶上方，仍报就先把起点移到净空为 0 的位置，"
+                "或提高 flight_altitude。"
             ),
         )
 

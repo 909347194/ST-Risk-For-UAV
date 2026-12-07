@@ -2,6 +2,10 @@
 
 BOUNDS_KEYS = ("x_min", "x_max", "y_min", "y_max")
 
+#: 终点落在建筑内时，抬到楼顶之上的净空（米）。
+#: 规划层与端点层（`model_id` 模式按真实足迹判定）共用这一口径，别各写一份。
+GOAL_ROOF_CLEARANCE_M = 10.0
+
 
 def validate_bounds(bounds: dict) -> None:
     """校验规划区域边界 — 缺键或非数值以 ValueError 明确拒绝

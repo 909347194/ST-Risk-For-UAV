@@ -38,11 +38,20 @@ class _ObstacleIndex:
                 for j in range(j0, j1 + 1):
                     self.buckets.setdefault((i, j), []).append(obs)
 
-    def blocked(self, x: float, y: float) -> bool:
+    def blocked(self, x: float, y: float, z: float | None = None) -> bool:
+        """该点是否被障碍占据
+
+        ``center.z`` 有值（建筑顶高）时按 3D 判：高于楼顶的点是从楼上飞过，
+        不算穿楼；没有顶高（``z<=0``）的障碍按"无限高"处理，维持 2D 阻挡语义。
+        """
         bucket = self.buckets.get((math.floor(x / self.cell), math.floor(y / self.cell)))
         if not bucket:
             return False
         for obs in bucket:
+            if z is not None:
+                top = float(obs.center.z or 0.0)
+                if top > 0.0 and z > top:
+                    continue
             dx = x - obs.center.x
             dy = y - obs.center.y
             if dx * dx + dy * dy <= obs.radius**2:
@@ -56,17 +65,20 @@ def is_path_clear(waypoints: list[Waypoint], obstacles: list[Obstacle],
 
     规划器可能给出"两点直连"的兜底或退化解，调用方若不复核就会把一条穿楼
     直线当成规划结果。采样密度 1 m 对米级障碍物足够。
+
+    竖直方向按航段线性插值一并采样：障碍带顶高时可以飞越（3D），
+    不带顶高的按无限高处理（2D 阻挡）。
     """
     if len(waypoints) < 2:
         return False
     index = _ObstacleIndex(obstacles)
     for a, b in pairwise(waypoints):
-        ax, ay = a.position.x, a.position.y
-        bx, by = b.position.x, b.position.y
+        ax, ay, az = a.position.x, a.position.y, a.position.z
+        bx, by, bz = b.position.x, b.position.y, b.position.z
         span = math.hypot(bx - ax, by - ay)
         n = max(1, int(span / step) + 1)
         for i in range(n + 1):
             t = i / n
-            if index.blocked(ax + (bx - ax) * t, ay + (by - ay) * t):
+            if index.blocked(ax + (bx - ax) * t, ay + (by - ay) * t, az + (bz - az) * t):
                 return False
     return True
