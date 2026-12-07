@@ -211,6 +211,23 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     lastAction.value = { title, status, detail, ts: new Date().toISOString() };
   }
 
+  /**
+   * 异步操作的空间守卫。
+   *
+   * 规划 / 分配要跑好几秒，这期间用户完全可能切到另一个对话。await 回来时如果
+   * 直接写 `plan.value` / `tasks` / `pushMessage`，结果就会串到**新**对话里。
+   * 所以每个异步流程开始时快照 spaceId，回来后先问 `isCurrent()`：
+   * 不是就只把结果落回原对话（`session.*` 的 spaceId 参数），不碰当前界面。
+   */
+  function spaceGuard() {
+    const session = useSessionStore();
+    const id = session.current?.id ?? null;
+    return {
+      id,
+      isCurrent: () => id !== null && (session.current?.id ?? null) === id,
+    };
+  }
+
   function selectedUavLonLat(): { lon: number; lat: number } | null {
     const fleet = useFleetStore();
     const uav = fleet.selectedUav;
@@ -320,9 +337,12 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     // 首次点选：按需补一条航线，起点取执行该任务的无人机位置
     task.status = 'pending';
     const session = useSessionStore();
+    const guard = spaceGuard();
     try {
       const start = uavLonLat(task.assignee ?? task.uavId) ?? preferredStartLonLat() ?? task.start;
       const result = await runPlan({ start, goal: task.goal, alt: task.alt, uavId: task.assignee ?? task.uavId, silent: true });
+      // 补算期间切走了：航线已由 runPlan 落回原对话，别写当前任务卡
+      if (!guard.isCurrent()) return;
       task.start = { ...start };
       task.plan = result;
       task.status = 'ready';
@@ -588,6 +608,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
 
   async function clarifyConfirm() {
     const session = useSessionStore();
+    const guard = spaceGuard();
     const rows = clarify.rows;
     if (rows.length === 0) return;
 
@@ -638,27 +659,40 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       return;
     }
 
-    parseResult.value = parsed;
-    draft.flightAltitude = alt;
-    closeClarify();
-    clarify.submitting = false;
-    busy.value = '';
+    if (guard.isCurrent()) {
+      parseResult.value = parsed;
+      draft.flightAltitude = alt;
+      closeClarify();
+      clarify.submitting = false;
+      busy.value = '';
 
-    const chain = parsed.tasks.map((task, i) => `${i + 1}.${task.name}`).join(' ');
-    session.pushMessage(
-      'assistant',
-      `已按你确认的任务点执行：${chain}（巡航 ${alt} m；终点高度按楼顶/空地自动定）`,
-      'info',
-    );
+      const chain = parsed.tasks.map((task, i) => `${i + 1}.${task.name}`).join(' ');
+      session.pushMessage(
+        'assistant',
+        `已按你确认的任务点执行：${chain}（巡航 ${alt} m；终点高度按楼顶/空地自动定）`,
+        'info',
+      );
+    } else {
+      // 确认期间切走了：弹框和状态归新对话，执行结果写回原对话
+      clarify.submitting = false;
+      busy.value = '';
+      session.pushMessage(
+        'assistant',
+        `原对话的任务点已确认，正在继续规划（巡航 ${alt} m）。`,
+        'info',
+        undefined,
+        guard.id,
+      );
+    }
 
     // 执行阶段单独兜：弹框已关，失败必须落到对话里，不能塞进看不到的 clarify.error
     try {
       await dispatchFlow(instruction, parsed, alt);
     } catch (err) {
       const message = errorText(err);
-      session.pushMessage('assistant', message, 'error');
-      setLastAction('任务执行', 'fail', message);
-      await session.log({ action: '任务执行', status: 'fail', detail: message });
+      session.pushMessage('assistant', message, 'error', undefined, guard.isCurrent() ? undefined : guard.id);
+      if (guard.isCurrent()) setLastAction('任务执行', 'fail', message);
+      await session.log({ action: '任务执行', status: 'fail', detail: message }, guard.id);
     }
   }
 
@@ -715,6 +749,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     // selectedUavId 可能是空串（状态恢复/机队未加载），?? 兜不住，这里用 || 落到默认机
     const uavId = overrides?.uavId || fleet.selectedUavId || fleet.uavs[0]?.id || 'uav-01';
     const speed = fleet.uavs.find((u) => u.id === uavId)?.speed ?? draft.speed;
+    const guard = spaceGuard();
     busy.value = 'plan';
     try {
       const result = await nodeApi.plan({
@@ -730,6 +765,29 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         speed,
       });
 
+      const detail = `${fmtDistance(result.plan.totalDistance)} · ${fmtDuration(result.plan.estimatedTime)} · ${result.plan.waypointCount} 航点`;
+
+      // 用户已经切到别的对话：结果只落回原对话，不碰当前界面
+      if (!guard.isCurrent()) {
+        await session.saveRoute(`route-${result.plan.taskId || Date.now()}`, result, guard.id);
+        await session.log({ action: '航线规划', status: 'ok', detail }, guard.id);
+        if (!overrides?.silent) {
+          session.pushMessage(
+            'assistant',
+            `航线已生成：${detail}，巡航高度 ${alt} m，算法 ${result.algorithm}。`,
+            'plan',
+            {
+              distance: result.plan.totalDistance,
+              duration: result.plan.estimatedTime,
+              waypoints: result.plan.waypointCount,
+              algorithm: result.algorithm,
+            },
+            guard.id,
+          );
+        }
+        return result;
+      }
+
       plan.value = result;
       routeVersion.value += 1;
       draft.start = { ...start };
@@ -742,7 +800,6 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         ts: Date.now(),
       };
 
-      const detail = `${fmtDistance(result.plan.totalDistance)} · ${fmtDuration(result.plan.estimatedTime)} · ${result.plan.waypointCount} 航点`;
       setLastAction('航线规划', 'ok', detail);
       await session.saveRoute(`route-${result.plan.taskId || Date.now()}`, result);
       await session.log({ action: '航线规划', status: 'ok', detail });
@@ -764,11 +821,11 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       return result;
     } catch (err) {
       const message = errorText(err);
-      setLastAction('航线规划', 'fail', message);
-      await session.log({ action: '航线规划', status: 'fail', detail: message });
+      if (guard.isCurrent()) setLastAction('航线规划', 'fail', message);
+      await session.log({ action: '航线规划', status: 'fail', detail: message }, guard.id);
       throw new Error(message);
     } finally {
-      busy.value = '';
+      if (guard.isCurrent()) busy.value = '';
     }
   }
 
@@ -786,6 +843,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     energy_strategy?: string;
   }) {
     const session = useSessionStore();
+    const guard = spaceGuard();
     busy.value = 'allocate';
     try {
       const result = await pythonApi.allocate({
@@ -795,19 +853,24 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         stations: req.stations ?? [],
         energy_strategy: req.energy_strategy ?? 'none',
       });
-      allocation.value = result;
       const detail = `${result.allocations.length} 条分配 · ${result.unassigned_tasks.length} 个未分配 · ${result.algorithm_used}`;
+      if (!guard.isCurrent()) {
+        // 切到别的对话了：分配结果不写当前界面，只记到原对话
+        await session.log({ action: '任务分配', status: 'ok', detail }, guard.id);
+        return result;
+      }
+      allocation.value = result;
       setLastAction('任务分配', 'ok', detail);
       await session.log({ action: '任务分配', status: 'ok', detail });
       await persist();
       return result;
     } catch (err) {
       const message = errorText(err);
-      setLastAction('任务分配', 'fail', message);
-      await session.log({ action: '任务分配', status: 'fail', detail: message });
+      if (guard.isCurrent()) setLastAction('任务分配', 'fail', message);
+      await session.log({ action: '任务分配', status: 'fail', detail: message }, guard.id);
       throw new Error(message);
     } finally {
-      busy.value = '';
+      if (guard.isCurrent()) busy.value = '';
     }
   }
 
@@ -817,6 +880,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     min_battery_reserve?: number;
   }) {
     const session = useSessionStore();
+    const guard = spaceGuard();
     busy.value = 'adapt';
     try {
       const result = await pythonApi.batchAdaptability({
@@ -824,24 +888,28 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         task: payload.task,
         min_battery_reserve: payload.min_battery_reserve ?? 0.2,
       });
-      adaptability.value = {
-        results: result.results as unknown as Array<Record<string, unknown>>,
-        best: result.best_uav_id,
-      };
       const best = result.results.find((r) => r.uav_id === result.best_uav_id);
       const detail = best
         ? `最优 ${best.uav_id} · 适配分 ${(best.score * 100).toFixed(0)}%`
         : `已评估 ${result.results.length} 架`;
+      if (!guard.isCurrent()) {
+        await session.log({ action: '适配评估', status: 'ok', detail }, guard.id);
+        return result;
+      }
+      adaptability.value = {
+        results: result.results as unknown as Array<Record<string, unknown>>,
+        best: result.best_uav_id,
+      };
       setLastAction('适配评估', 'ok', detail);
       await session.log({ action: '适配评估', status: 'ok', detail });
       return result;
     } catch (err) {
       const message = errorText(err);
-      setLastAction('适配评估', 'fail', message);
-      await session.log({ action: '适配评估', status: 'fail', detail: message });
+      if (guard.isCurrent()) setLastAction('适配评估', 'fail', message);
+      await session.log({ action: '适配评估', status: 'fail', detail: message }, guard.id);
       throw new Error(message);
     } finally {
-      busy.value = '';
+      if (guard.isCurrent()) busy.value = '';
     }
   }
 
@@ -851,6 +919,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     weather_factor: number;
   }) {
     const session = useSessionStore();
+    const guard = spaceGuard();
     busy.value = 'risk';
     try {
       const result = await pythonApi.assessRisk({
@@ -858,19 +927,23 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         task: payload.task,
         weather_factor: payload.weather_factor,
       });
-      risk.value = result as unknown as Record<string, unknown>;
       const assessment = result.assessment;
       const detail = `${assessment.risk_level.toUpperCase()} · 综合 ${(assessment.overall_score * 100).toFixed(0)}% · ${result.pass_check ? '通过' : '未通过'}`;
+      if (!guard.isCurrent()) {
+        await session.log({ action: '风险评估', status: 'ok', detail }, guard.id);
+        return result;
+      }
+      risk.value = result as unknown as Record<string, unknown>;
       setLastAction('风险评估', 'ok', detail);
       await session.log({ action: '风险评估', status: 'ok', detail });
       return result;
     } catch (err) {
       const message = errorText(err);
-      setLastAction('风险评估', 'fail', message);
-      await session.log({ action: '风险评估', status: 'fail', detail: message });
+      if (guard.isCurrent()) setLastAction('风险评估', 'fail', message);
+      await session.log({ action: '风险评估', status: 'fail', detail: message }, guard.id);
       throw new Error(message);
     } finally {
-      busy.value = '';
+      if (guard.isCurrent()) busy.value = '';
     }
   }
 
@@ -925,9 +998,21 @@ export const useMissionStore = defineStore('workspace-mission', () => {
 
     chatBusy.value = true;
     busy.value = 'parse';
+    const guard = spaceGuard();
     try {
       // 先解析一次：三条流都要用它，单机巡回也要靠它判定
       const parsed = await nodeApi.parseInstruction(content);
+      // 解析期间切走了：别把结果塞进新对话，只把提示写回原对话
+      if (!guard.isCurrent()) {
+        session.pushMessage(
+          'assistant',
+          '这条指令已在原对话里解析完成，切回去继续确认即可。',
+          'info',
+          undefined,
+          guard.id,
+        );
+        return;
+      }
       parseResult.value = parsed;
       busy.value = '';
       await handleParsed(content, parsed);
@@ -935,6 +1020,18 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       busy.value = '';
       // 地名没落地：不是失败，而是「信息不全」——弹框让用户补位置（高度可留空自动）
       const payload = parseClarifyPayload(err);
+      if (!guard.isCurrent()) {
+        if (payload) {
+          session.pushMessage(
+            'assistant',
+            `原对话里还有任务点没落地（${payload.unrecognized.join('、') || '任务点'}），切回去补位置。`,
+            'info',
+            undefined,
+            guard.id,
+          );
+        }
+        return;
+      }
       if (payload) {
         openClarify({
           instruction: content,
@@ -956,7 +1053,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       setLastAction('任务解析', 'fail', message);
       void session.log({ action: '任务解析', status: 'fail', detail: message });
     } finally {
-      chatBusy.value = false;
+      if (guard.isCurrent()) chatBusy.value = false;
       busy.value = '';
     }
   }
@@ -1037,6 +1134,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
 
     const alt = clampAlt(altOverride ?? altitudeFromText(text) ?? draft.flightAltitude);
     const uavId = fleet.selectedUavId || fleet.uavs[0]?.id || 'uav-01';
+    const guard = spaceGuard();
     // 用户给过终点高度就带上，没给由后端判定
     const route = await runPlan({
       start,
@@ -1045,6 +1143,25 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       goalAlt: last.task.position.z > 0 ? last.task.position.z : 0,
       silent: true,
     });
+
+    // 已经切到别的对话：结果写回原对话，任务卡不进当前列表
+    if (!guard.isCurrent()) {
+      const detail = `${fmtDistance(route.plan.totalDistance)} · ${fmtDuration(route.plan.estimatedTime)} · ${route.plan.waypointCount} 航点`;
+      await session.log({ action: '航线规划', status: 'ok', detail }, guard.id);
+      session.pushMessage(
+        'assistant',
+        `【${summarize(usable.map((u) => u.task), text)}】航线已生成：${usable[0].task.name} → ${last.task.name}，巡航 ${route.flightAltitude ?? alt} m，${detail}。`,
+        'plan',
+        {
+          distance: route.plan.totalDistance,
+          duration: route.plan.estimatedTime,
+          waypoints: route.plan.waypointCount,
+          algorithm: route.algorithm,
+        },
+        guard.id,
+      );
+      return;
+    }
 
     // 识别到的任务立刻进左侧「任务」栏，并成为当前显示的任务
     const task = addTask({
@@ -1161,6 +1278,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     const assignee = pickTourUav(stops, returnHome);
     const start = uavLonLat(assignee.id) ?? preferredStartLonLat() ?? { ...DEFAULT_START };
 
+    const guard = spaceGuard();
     busy.value = 'plan';
     try {
       const result = await nodeApi.planRoute({
@@ -1177,6 +1295,29 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       });
 
       const route = toMissionRoute(result, stops);
+
+      // 已经切到别的对话：整条巡飞航线只落回原对话，不建当前任务卡
+      if (!guard.isCurrent()) {
+        const detail = `${route.waypointCount} 航点 · ${route.legs.length} 段${route.returnHome ? '（含返航）' : ''}`;
+        await session.saveRoute(`route-tour-${Date.now()}`, result, guard.id);
+        await session.log({ action: '航线规划', status: 'ok', detail }, guard.id);
+        session.pushMessage(
+          'assistant',
+          `【${summarizeTour(usable.map((u) => u.task), text)}】航线已生成：${route.stops
+            .map((s, i) => `${i + 1}.${s.name}`)
+            .join(' → ')}，巡航 ${cruiseAlt} m，${detail}。`,
+          'plan',
+          {
+            distance: route.totalDistance,
+            duration: route.estimatedTime,
+            waypoints: route.waypointCount,
+            algorithm: route.algorithm,
+          },
+          guard.id,
+        );
+        return;
+      }
+
       const task = addTask({
         title: summarizeTour(usable.map((u) => u.task), text),
         kind: 'route',
@@ -1239,11 +1380,11 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       );
     } catch (err) {
       const message = errorText(err);
-      setLastAction('航线规划', 'fail', message);
-      await session.log({ action: '航线规划', status: 'fail', detail: message });
+      if (guard.isCurrent()) setLastAction('航线规划', 'fail', message);
+      await session.log({ action: '航线规划', status: 'fail', detail: message }, guard.id);
       throw new Error(message);
     } finally {
-      busy.value = '';
+      if (guard.isCurrent()) busy.value = '';
     }
   }
 
@@ -1262,6 +1403,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     const byTaskId = new Map(usable.map((u) => [u.task.id, u]));
     const alt = clampAlt(altOverride ?? altitudeFromText(text) ?? draft.flightAltitude);
 
+    const guard = spaceGuard();
     busy.value = 'plan';
     const created: MissionTask[] = [];
     const lines: string[] = [];
@@ -1305,6 +1447,29 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         });
 
         const route = toMissionRoute(result, stops);
+
+        // 已经切到别的对话：这段结果落回原对话，剩下的机不再继续规划
+        if (!guard.isCurrent()) {
+          await session.saveRoute(`route-fleet-${Date.now()}`, result, guard.id);
+          await session.log(
+            { action: '航线规划', status: 'ok', detail: `${assigneeId} 航线已生成` },
+            guard.id,
+          );
+          session.pushMessage(
+            'assistant',
+            `【${assigneeId}】航线已生成：${fmtDistance(route.totalDistance)} · ${route.waypointCount} 航点（其余机未继续规划，切回后重新发指令即可）。`,
+            'plan',
+            {
+              distance: route.totalDistance,
+              duration: route.estimatedTime,
+              waypoints: route.waypointCount,
+              algorithm: route.algorithm,
+            },
+            guard.id,
+          );
+          return;
+        }
+
         const task = addTask({
           title: `${assigneeId}：${summarizeTour(items.map((u) => u.task), text)}`,
           kind: 'route',
@@ -1383,17 +1548,18 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       );
     } catch (err) {
       const message = errorText(err);
-      setLastAction('航线规划', 'fail', message);
-      await session.log({ action: '航线规划', status: 'fail', detail: message });
+      if (guard.isCurrent()) setLastAction('航线规划', 'fail', message);
+      await session.log({ action: '航线规划', status: 'fail', detail: message }, guard.id);
       throw new Error(message);
     } finally {
-      busy.value = '';
+      if (guard.isCurrent()) busy.value = '';
     }
   }
 
   async function allocationFlow(text: string, parsed: ParseResult, altOverride?: number) {
     const session = useSessionStore();
     const fleet = useFleetStore();
+    const guard = spaceGuard();
 
     const usable = usableTasks(parsed);
     if (usable.length === 0) {
@@ -1431,6 +1597,24 @@ export const useMissionStore = defineStore('workspace-mission', () => {
           stations: parsed.request.stations,
           energy_strategy: parsed.request.energy_strategy,
         });
+
+    // 已经切到别的对话：分配结果只记回原对话，不建当前任务卡
+    if (!guard.isCurrent()) {
+      const detail = `${result.allocations.length} 条分配 · ${result.unassigned_tasks.length} 个未分配 · ${result.algorithm_used}`;
+      await session.log({ action: '任务分配', status: 'ok', detail }, guard.id);
+      session.pushMessage(
+        'assistant',
+        `分配已完成：${detail}。切回原对话可查看各任务航线。`,
+        'allocate',
+        {
+          allocations: result.allocations.length,
+          unassigned: result.unassigned_tasks.length,
+          algorithm: result.algorithm_used,
+        },
+        guard.id,
+      );
+      return;
+    }
 
     if (locked) {
       allocation.value = result;
@@ -1536,6 +1720,10 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     routeVersion.value += 1;
     closeClarify();
     picking.value = null;
+    // 切换对话时把忙碌标记清掉：否则原对话的「规划中」会挂到新对话上，
+    // 新对话连消息都发不出去（sendInstruction 里 chatBusy 会直接 return）
+    busy.value = '';
+    chatBusy.value = false;
   }
 
   // 任何来源把 picking 清空（Esc / 点取消 / 选完点）都要让弹框退出「等选点」状态
