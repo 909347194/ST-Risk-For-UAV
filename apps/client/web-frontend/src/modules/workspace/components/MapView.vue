@@ -643,7 +643,8 @@ function drawClarify() {
 
   mission.clarify.rows.forEach((row, index) => {
     if (row.lon === null || row.lat === null) return;
-    const alt = Number.isFinite(row.alt) ? Math.max(1, row.alt) : 80;
+    // 高度留空（null）= 由后端判定，弹框阶段先画在地面附近，别假装它是 80 m
+    const alt = row.alt !== null && Number.isFinite(row.alt) ? Math.max(1, row.alt) : 1;
     source.entities.add({
       position: cartesian(row.lon, row.lat, alt),
       point: {

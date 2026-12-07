@@ -40,8 +40,8 @@ export interface ClarifyRow {
   name: string;
   lon: number | null;
   lat: number | null;
-  /** 该任务点高度（米，相对地面） */
-  alt: number;
+  /** 该任务点高度（米，相对地面）；null = 没指定，规划时按「楼顶+10 / 空地 10」自动定 */
+  alt: number | null;
   /** 地名没命中时库里的相似项，纯提示 */
   suggestions: string[];
   /** 位置是解析阶段就定下来的（不是用户刚点的） */
@@ -368,43 +368,43 @@ export const useMissionStore = defineStore('workspace-mission', () => {
   // ── 补点弹框 ────────────────────────────────────────────────
   let clarifySeq = 0;
 
-  function makeRow(input: Partial<ClarifyRow> & { name: string; alt: number }): ClarifyRow {
+  function makeRow(input: Partial<ClarifyRow> & { name: string; alt?: number | null }): ClarifyRow {
     clarifySeq += 1;
     return {
       key: `clarify-${clarifySeq}`,
       name: input.name,
       lon: input.lon ?? null,
       lat: input.lat ?? null,
-      alt: input.alt,
+      alt: input.alt ?? null,
       suggestions: input.suggestions ?? [],
       fromParse: input.fromParse ?? false,
     };
   }
 
-  /** 解析成功时的行：位置/高度都按识别结果预填，用户只需改不对的那几个 */
-  function rowsFromParse(parsed: ParseResult, alt: number): ClarifyRow[] {
+  /** 解析成功时的行：位置按识别结果预填；高度只在解析明确给了 z 时才填，否则留空交给后端判定 */
+  function rowsFromParse(parsed: ParseResult): ClarifyRow[] {
     const rows = parsed.tasks.map((task, i) => {
       const pos = taskLonLat(task);
       return makeRow({
         name: (task.place || task.name || `任务点${i + 1}`).trim(),
         lon: pos?.lon ?? null,
         lat: pos?.lat ?? null,
-        alt: clampAlt(task.position.z || alt),
+        alt: task.position.z > 0 ? clampAlt(task.position.z) : null,
         fromParse: Boolean(pos),
       });
     });
-    return rows.length > 0 ? rows : [makeRow({ name: '任务点1', alt })];
+    return rows.length > 0 ? rows : [makeRow({ name: '任务点1', alt: null })];
   }
 
   /** 422 时的行：后端把整张任务点清单带回来了，没落地的点留空等用户点图 */
-  function rowsFromClarify(tasks: ClarifyTaskInfo[], alt: number): ClarifyRow[] {
-    if (tasks.length === 0) return [makeRow({ name: '任务点1', alt })];
+  function rowsFromClarify(tasks: ClarifyTaskInfo[]): ClarifyRow[] {
+    if (tasks.length === 0) return [makeRow({ name: '任务点1', alt: null })];
     return tasks.map((task, i) => ({
       key: `clarify-422-${task.index}-${i}`,
       name: (task.place || task.name || `任务点${i + 1}`).trim(),
       lon: task.resolved ? task.lon : null,
       lat: task.resolved ? task.lat : null,
-      alt: clampAlt(task.z || alt),
+      alt: task.z > 0 ? clampAlt(task.z) : null,
       suggestions: task.suggestions ?? [],
       fromParse: task.resolved,
     }));
@@ -456,7 +456,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
   }
 
   function clarifyAddRow() {
-    const alt = clarify.rows[0]?.alt ?? clampAlt(draft.flightAltitude);
+    const alt = clarify.rows[0]?.alt ?? null;
     clarify.rows.push(makeRow({ name: `任务点${clarify.rows.length + 1}`, alt }));
   }
 
@@ -499,13 +499,18 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     );
   }
 
-  /** 确认后的 coordinates：经纬度 → 局部米制，z 就是用户给的任务点高度 */
+  /** 确认后的 coordinates：经纬度 → 局部米制；z=0 表示没指定高度（后端按建筑判定） */
   function clarifyLocations(rows: ClarifyRow[]) {
     const fleet = useFleetStore();
     return rows.map((row) => {
       const local = lonLatToLocal(row.lon as number, row.lat as number, fleet.frame);
       if (!local) throw new Error('空域模型未加载，无法把手填经纬度换算成局部坐标');
-      return { x: local.x, y: local.y, z: clampAlt(row.alt), name: row.name.trim() || '任务点' };
+      return {
+        x: local.x,
+        y: local.y,
+        z: row.alt === null ? 0 : clampAlt(row.alt),
+        name: row.name.trim() || '任务点',
+      };
     });
   }
 
@@ -556,9 +561,14 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       clarify.error = `「${empty.name}」还没有位置：点「地图选点」在地图上点一下，或直接填经纬度`;
       return;
     }
-    const badAlt = rows.find((row) => !Number.isFinite(row.alt) || row.alt < ALT_MIN_M || row.alt > ALT_MAX_M);
+    // 高度可以留空（= 交给后端按楼顶/空地判定）；填了就必须在飞行带内
+    const badAlt = rows.find(
+      (row) =>
+        row.alt !== null &&
+        (!Number.isFinite(row.alt) || row.alt < ALT_MIN_M || row.alt > ALT_MAX_M),
+    );
     if (badAlt) {
-      clarify.error = `「${badAlt.name}」的高度要在 ${ALT_MIN_M}–${ALT_MAX_M} m 之间（规划器真高带）`;
+      clarify.error = `「${badAlt.name}」的高度要在 ${ALT_MIN_M}–${ALT_MAX_M} m 之间（规划器真高带），或留空自动`;
       return;
     }
 
@@ -566,7 +576,9 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     clarify.error = '';
     busy.value = 'parse';
     const instruction = clarify.instruction;
-    const alt = clampAlt(Math.max(...rows.map((row) => row.alt)));
+    // 巡航高度：取用户填过的最高点；一个都没填就用当前巡航高度
+    const given = rows.map((row) => row.alt).filter((v): v is number => v !== null);
+    const alt = clampAlt(given.length > 0 ? Math.max(...given) : draft.flightAltitude);
 
     let parsed: ParseResult;
     try {
@@ -578,7 +590,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       // 补完还有没落地的点（模型这次识别的任务变多了等）：把新清单再摆回来
       const again = parseClarifyPayload(err);
       if (again) {
-        clarify.rows = rowsFromClarify(again.tasks, alt);
+        clarify.rows = rowsFromClarify(again.tasks);
         clarify.reason = '还有任务点没落地，再确认一次';
         clarify.error = again.unrecognized.length
           ? `仍没认出：${again.unrecognized.join('、')}`
@@ -653,6 +665,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     start?: { lon: number; lat: number };
     goal?: { lon: number; lat: number };
     alt?: number;
+    /** 终点指定高度；不传/≤0 = 交给后端按楼顶/空地判定 */
+    goalAlt?: number;
     uavId?: string;
     silent?: boolean;
   }): Promise<PlanResult> {
@@ -673,9 +687,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         uavId,
         taskId: draft.taskId,
         start: { ...start, alt },
-        // 终点高度不跟巡航高度走：传 0 让后端按「终点与建筑的关系」定
-        // （楼内 → 楼顶 + 10 m，空地 → 10 m），alt 只作为巡航高度/高度切片
-        goal: { ...goal, alt: 0 },
+        // 终点高度：调用方指定了就按指定的，没指定（或 ≤0）交给后端按建筑关系判定
+        goal: { ...goal, alt: overrides?.goalAlt && overrides.goalAlt > 0 ? clampAlt(overrides.goalAlt) : 0 },
         flightAltitude: alt,
         searchMargin: draft.searchMargin,
         algorithm: draft.algorithm,
@@ -885,13 +898,12 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       await handleParsed(content, parsed);
     } catch (err) {
       busy.value = '';
-      // 地名没落地：不是失败，而是「信息不全」——弹框让用户补位置与高度
+      // 地名没落地：不是失败，而是「信息不全」——弹框让用户补位置（高度可留空自动）
       const payload = parseClarifyPayload(err);
       if (payload) {
-        const alt = clampAlt(altitudeFromText(content) ?? draft.flightAltitude);
         openClarify({
           instruction: content,
-          rows: rowsFromClarify(payload.tasks, alt),
+          rows: rowsFromClarify(payload.tasks),
           reason: payload.unrecognized.length
             ? `没认出「${payload.unrecognized.join('、')}」在哪`
             : '有任务点没落到地图上',
@@ -899,7 +911,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         });
         session.pushMessage(
           'assistant',
-          `没识别到「${payload.unrecognized.join('、') || '任务点'}」的具体位置。请在弹框里点图或填经纬度，并把每个任务点的高度确认一下，我按你定的点执行。`,
+          `没识别到「${payload.unrecognized.join('、') || '任务点'}」的具体位置。请在弹框里点图或填经纬度，高度可留空（留空则按楼顶/空地自动定）。`,
           'info',
         );
         return;
@@ -915,27 +927,29 @@ export const useMissionStore = defineStore('workspace-mission', () => {
   }
 
   /**
-   * 解析结果分流：**只在位置缺失时**弹框补点，齐了直接执行。
-   * 飞行高度不在这里确认——句子里没说就沿用当前巡航高度（draft.flightAltitude），
-   * 终点高度由后端按「楼顶 + 10 m / 空地 10 m」判定；再让用户填统一高度只会
-   * 把它又变成终点高度，和自动判定打架。
+   * 解析结果分流：位置或高度缺了先弹框确认，齐了直接执行。
+   * 弹框里的高度**默认留空**，留空就由后端按「楼顶 + 10 m / 空地 10 m」判定；
+   * 填了才当该点的指定高度。巡飞/编队不再把巡航高度塞给停靠点。
    */
   async function handleParsed(text: string, parsed: ParseResult) {
     const session = useSessionStore();
     const recognized = altitudeFromText(text) ?? parsed.altitude ?? null;
     const alt = clampAlt(recognized ?? draft.flightAltitude);
-    const rows = rowsFromParse(parsed, alt);
+    const rows = rowsFromParse(parsed);
 
     const missingPos = rows.some((row) => row.lon === null || row.lat === null);
+    const missingAlt = recognized === null;
     const noTask = parsed.tasks.length === 0;
 
-    if (missingPos || noTask) {
+    if (missingPos || missingAlt || noTask) {
       openClarify({
         instruction: text,
         rows,
         reason: noTask
           ? '这句话里没说清要去哪，请在地图上点出任务点'
-          : '没识别到任务点位置，请在地图上点出或填经纬度',
+          : missingPos
+            ? '没识别到任务点位置，请在地图上点出或填经纬度'
+            : `这句话里没说飞行高度（巡航默认 ${alt} m）。高度可留空——留空则按楼顶/空地自动定`,
         parsed,
       });
       const list = rows
@@ -945,7 +959,9 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         'assistant',
         noTask
           ? '这句话里没有可落地的任务点：请在弹框里点出位置，我再继续。'
-          : `识别到 ${rows.length} 个任务点：${list}。还缺任务点位置，请在弹框里确认后执行。`,
+          : missingPos
+            ? `识别到 ${rows.length} 个任务点：${list}。还缺任务点位置，请在弹框里确认后执行。`
+            : `识别到 ${rows.length} 个任务点：${list}。确认位置后执行；高度留空则由楼顶/空地自动定。`,
         'info',
       );
       return;
@@ -986,7 +1002,14 @@ export const useMissionStore = defineStore('workspace-mission', () => {
 
     const alt = clampAlt(altOverride ?? altitudeFromText(text) ?? draft.flightAltitude);
     const uavId = fleet.selectedUavId || fleet.uavs[0]?.id || 'uav-01';
-    const route = await runPlan({ start, goal, alt, silent: true });
+    // 用户给过终点高度就带上，没给由后端判定
+    const route = await runPlan({
+      start,
+      goal,
+      alt,
+      goalAlt: last.task.position.z > 0 ? last.task.position.z : 0,
+      silent: true,
+    });
 
     // 识别到的任务立刻进左侧「任务」栏，并成为当前显示的任务
     const task = addTask({
@@ -1087,15 +1110,14 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     if (usable.length < 2) throw new Error('单机巡回至少需要两个任务点，试试「派一架无人机巡航大昭寺、八廓街」。');
     if (!fleet.model) throw new Error('空域模型未加载');
 
-    // 停靠点高度一律交给后端判定（楼内 → 楼顶 + 10 m，空地 → 10 m）。
-    // 弹框里确认的"高度"是**巡航高度**（飞行高度），不是终点高度，别再往下传。
+    // 停靠点高度：用户填了就用，留空（0）交给后端按「楼顶 + 10 / 空地 10」判定
     const stops = usable.map(({ task, lon, lat }) => ({
       name: (task.place || task.name || '停靠点').split(/\s+/)[0],
       lon,
       lat,
       x: task.position.x,
       y: task.position.y,
-      alt: 0,
+      alt: task.position.z > 0 ? clampAlt(task.position.z) : 0,
     }));
     // 巡航高度单独算（高度切片 / 起点爬升用），不被"终点默认高度"带走
     const cruiseAlt = clampAlt(altOverride ?? altitudeFromText(text) ?? draft.flightAltitude);
@@ -1220,14 +1242,14 @@ export const useMissionStore = defineStore('workspace-mission', () => {
           .filter((v): v is { task: ParsedTask; lon: number; lat: number } => Boolean(v));
         if (items.length === 0) continue;
 
-        // 与 tourFlow 同口径：停靠点高度交给后端判定，弹框确认的高度只算巡航高度
+        // 与 tourFlow 同口径：填了就按填的高度，留空交给后端判定
         const stops = items.map(({ task, lon, lat }) => ({
           name: (task.place || task.name || '停靠点').split(/\s+/)[0],
           lon,
           lat,
           x: task.position.x,
           y: task.position.y,
-          alt: 0,
+          alt: task.position.z > 0 ? clampAlt(task.position.z) : 0,
         }));
         const cruiseAlt = alt;
         const assigneeId = craft.uavId || fleet.selectedUavId || fleet.uavs[0]?.id || 'uav-01';
@@ -1268,7 +1290,14 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         sumDuration += route.estimatedTime;
         sumWaypoints += route.waypointCount;
 
-        const chain = `${stops.map((s, i) => `${i + 1}.${s.name}(${s.alt}m)`).join(' → ')}${
+        // 停靠点高度以后端判定结果为准（填了才回显填的值），取该段航点末点 z
+        const goLegs = route.legs.filter((l) => l.kind === 'go');
+        const stopAlt = (i: number) => {
+          const leg = goLegs[i];
+          const z = leg?.waypoints[leg.waypoints.length - 1]?.z;
+          return Math.round(z ?? cruiseAlt);
+        };
+        const chain = `${stops.map((s, i) => `${i + 1}.${s.name}(${stopAlt(i)}m)`).join(' → ')}${
           route.returnHome ? ' → 返航' : ''
         }`;
         lines.push(
