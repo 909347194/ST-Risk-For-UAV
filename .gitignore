@@ -55,3 +55,8 @@ postman/*
 # === workbuddy（本地记忆 / 对话工程空间，不入库） ===
 .workbuddy/
 spaces/
+
+# === 根 data/ 基础数据包（建筑/道路/DEM/人口底图，走 Git LFS 或数据盘） ===
+# 只保留 README.md 说明；注意前导 / 只锚定仓库根，别误伤后端 data/（world/mission）
+/data/*
+!/data/README.md
