@@ -66,8 +66,9 @@ def test_time_limit_is_round_trip():
 def test_round_trip_doubles_cost_without_changing_assignment():
     uavs = [_uav(uid="a"), _uav(uid="b", x=50.0)]
     tasks = [_task(tid="t1", x=1000.0), _task(tid="t2", x=200.0)]
-    on, _ = hungarian_allocate(uavs, tasks, capability=False, round_trip=True)
-    off, _ = hungarian_allocate(uavs, tasks, capability=False, round_trip=False)
+    # 关掉选机附加项：本例只验证 ×2 的纯比例性质，附加项会破坏精确倍数
+    on, _ = hungarian_allocate(uavs, tasks, capability=False, round_trip=True, selection_weight=0.0)
+    off, _ = hungarian_allocate(uavs, tasks, capability=False, round_trip=False, selection_weight=0.0)
 
     pairs_on = sorted((a.uav_id, a.task_id) for a in on)
     pairs_off = sorted((a.uav_id, a.task_id) for a in off)
