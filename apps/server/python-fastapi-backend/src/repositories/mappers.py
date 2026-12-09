@@ -49,6 +49,8 @@ def uav_to_model(uav: UAV) -> UAVModel:
         max_payload=uav.max_payload,
         battery=uav.battery,
         status=uav.status.value,
+        # 必须带上：save 用 session.merge，漏掉这列会把已有 base_id 覆盖成 NULL
+        base_id=uav.base_id,
     )
 
 
@@ -57,6 +59,7 @@ def uav_to_domain(row) -> UAV:
 
     position 列由查询里的 ST_AsText(...) 别名 position_wkt 提供 ——
     不能直接读 row.position，那是 WKBElement 而非文本。
+    base_id 可能为空（多基站/历史数据），用 getattr 容忍未选该列的旧查询。
     """
     return UAV(
         id=row.id,
@@ -65,6 +68,7 @@ def uav_to_domain(row) -> UAV:
         max_payload=row.max_payload,
         battery=row.battery,
         status=UAVStatus(row.status),
+        base_id=getattr(row, "base_id", None),
     )
 
 

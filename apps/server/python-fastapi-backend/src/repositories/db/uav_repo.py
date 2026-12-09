@@ -29,6 +29,7 @@ class UAVDbRepository:
             UAVModel.max_payload,
             UAVModel.battery,
             UAVModel.status,
+            UAVModel.base_id,
             func.ST_AsText(UAVModel.position).label("position_wkt"),
         )
 
