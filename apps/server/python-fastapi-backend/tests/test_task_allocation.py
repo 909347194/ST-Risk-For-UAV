@@ -92,7 +92,8 @@ def test_de_decode_nearest_neighbor():
 def test_de_compute_path_costs():
     uavs = [_de_uav(0, 0, "uav-0")]
     tasks = [_de_task(10, 0, "task-0"), _de_task(30, 0, "task-1")]
-    solver = DiscreteDESolver(uavs, tasks, seed=0)
+    # 开环口径对照：闭环会多一段返程，闭环行为见 test_de_close_loop.py
+    solver = DiscreteDESolver(uavs, tasks, seed=0, close_loop=False)
     costs = solver.compute_path_costs({0: [0, 1]})
     assert costs[0] == pytest.approx([10.0, 20.0])
 
@@ -150,7 +151,7 @@ def test_de_crossover_preserves_fractional_genes():
 def test_de_evaluate_constrained_no_violation():
     uav = _de_uav(0, 0, "uav-0", battery=1000.0, speed=10.0)  # 默认航程 = 1000/0.1 = 10000
     task = _de_task(10, 0, "task-0")  # 无 time_limit
-    solver = DiscreteDESolver([uav], [task], seed=0)
+    solver = DiscreteDESolver([uav], [task], seed=0, close_loop=False)  # 开环对照
     fitness = solver.evaluate_constrained([0])
     # path_cost=10, flight_time=1.0, 违反量=0（单机 var=0）
     assert fitness == pytest.approx(10.0 + 0.5 * 1.0)  # 10.5
@@ -159,7 +160,7 @@ def test_de_evaluate_constrained_no_violation():
 def test_de_evaluate_range_violation():
     uav = _de_uav(0, 0, "uav-0", battery=1000.0, speed=10.0)
     task = _de_task(10, 0, "task-0")
-    solver = DiscreteDESolver([uav], [task], uav_max_ranges=[5.0], seed=0)
+    solver = DiscreteDESolver([uav], [task], uav_max_ranges=[5.0], seed=0, close_loop=False)
     fitness = solver.evaluate_constrained([0])
     # 违反量 = (10-5)/5 = 1.0
     assert fitness == pytest.approx(10.0 + 0.5 + 500.0 * 1.0)  # 510.5
@@ -168,7 +169,7 @@ def test_de_evaluate_range_violation():
 def test_de_evaluate_deadline_violation():
     uav = _de_uav(0, 0, "uav-0", battery=1000.0, speed=10.0)
     task = _de_task(10, 0, "task-0", time_limit=0.5)
-    solver = DiscreteDESolver([uav], [task], seed=0)
+    solver = DiscreteDESolver([uav], [task], seed=0, close_loop=False)  # 开环对照
     fitness = solver.evaluate_constrained([0])
     # flight_time=1.0 > 0.5 → 违反量 0.5
     assert fitness == pytest.approx(10.0 + 0.5 + 500.0 * 0.5)  # 260.5
@@ -636,7 +637,7 @@ def test_de_fitness_with_energy_uses_real_time():
     uavs = [_de_uav(0, 0, "uav-0", battery=100.0)]
     tasks = [_de_task(10, 0, "task-0")]
     stations = [ChargingStation(id="S", position=Position(x=50, y=0, z=0), power=700.0)]
-    solver = DiscreteDESolver(uavs, tasks, stations=stations, sigma=10.0, seed=0)
+    solver = DiscreteDESolver(uavs, tasks, stations=stations, sigma=10.0, seed=0, close_loop=False)
     f = solver.evaluate_constrained([0])
     assert f == pytest.approx(1.5)
 
@@ -656,7 +657,7 @@ def test_de_fitness_energy_with_charging_stop():
                 max_payload=5.0, battery=15.0)]
     tasks = [_de_task(100, 0, "task-0")]
     stations = [ChargingStation(id="S", position=Position(x=50, y=0, z=0), power=700.0)]
-    solver = DiscreteDESolver(uavs, tasks, stations=stations, sigma=10.0, seed=0)
+    solver = DiscreteDESolver(uavs, tasks, stations=stations, sigma=10.0, seed=0, close_loop=False)
     f = solver.evaluate_constrained([0])
     assert f == pytest.approx(53.57142857142857)
 
@@ -668,7 +669,7 @@ def test_de_fitness_energy_deadline_uses_real_arrival_time():
                 max_payload=5.0, battery=15.0)]
     tasks = [_de_task(100, 0, "task-0", time_limit=30.0)]
     stations = [ChargingStation(id="S", position=Position(x=50, y=0, z=0), power=700.0)]
-    solver = DiscreteDESolver(uavs, tasks, stations=stations, sigma=10.0, seed=0)
+    solver = DiscreteDESolver(uavs, tasks, stations=stations, sigma=10.0, seed=0, close_loop=False)
     f = solver.evaluate_constrained([0])
     assert f == pytest.approx(303.5714285714286)
 

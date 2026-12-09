@@ -8,6 +8,7 @@ from src.domain.models import UAV, Task, TaskAllocation
 from src.algorithms.task_allocation._common import (
     build_cost_matrix,
     derive_uav_ranges,
+    build_distance_matrix,
     build_energy_matrix,
 )
 from src.algorithms.task_allocation.energy import (
@@ -52,6 +53,7 @@ class DiscreteDESolver:
         stations: list | None = None,
         sigma: float | None = None,
         energy_strategy: str = "dp",
+        close_loop: bool = True,
     ):
         self.uavs = uavs
         self.tasks = tasks
@@ -102,6 +104,10 @@ class DiscreteDESolver:
         self.stations = stations or []
         self.sigma = sigma
         self.energy_strategy = energy_strategy
+        # True = 路线必须飞回起点（基站）；False 仅供对照旧的开环口径与回归测试
+        self.close_loop = close_loop
+        # 航程/能量判定用纯距离；cost_matrix 的优先级权重只用于优化目标
+        self.dist_matrix = build_distance_matrix(uavs, tasks, self.stations)
         self._energy_enabled = bool(self.stations) and energy_strategy != "none"
         if self._energy_enabled and energy_per_meter <= 0:
             raise ValueError(f"energy_per_meter 必须 > 0，当前: {energy_per_meter}")
@@ -141,7 +147,10 @@ class DiscreteDESolver:
         self, uav_task_dict: dict[int, list[int]]
     ) -> dict[int, list[float]]:
         """计算每架 UAV 任务序列的逐段代价"""
-        return encoding.compute_path_costs(self.cost_matrix, self.N_uav, self.N_task, uav_task_dict)
+        return encoding.compute_path_costs(
+            self.cost_matrix, self.N_uav, self.N_task, uav_task_dict,
+            close_loop=self.close_loop,
+        )
 
     # ———— 补给计划(内层 DP, 带缓存) ————
     def _plan_for_seq(self, uav_idx: int, seq: list[int]) -> RechargePlan | None:
@@ -150,6 +159,8 @@ class DiscreteDESolver:
         if key in self._dp_cache:
             return self._dp_cache[key]
         seq_matrix = [uav_idx] + [self.N_uav + tid for tid in seq]
+        if self.close_loop and seq:
+            seq_matrix.append(uav_idx)       # 返程回基站，否则补给计划只算单程
         uav = self.uavs[uav_idx]
         if self.energy_strategy == "greedy":
             plan = greedy_insert_stations(
@@ -166,6 +177,8 @@ class DiscreteDESolver:
 
     def _infeasible_plan(self, uav_idx: int, seq: list[int]) -> RechargePlan:
         seq_matrix = [uav_idx] + [self.N_uav + tid for tid in seq]
+        if self.close_loop and seq:
+            seq_matrix.append(uav_idx)       # 占位计划也要如实计入返程能耗
         uav = self.uavs[uav_idx]
         arrival_times = [0.0]
         total_energy = 0.0
@@ -255,7 +268,8 @@ class DiscreteDESolver:
     def evaluate(self, individual: list[int]) -> float:
         """基础适应度 = 总路径代价 + 超航程惩罚"""
         return fitness.evaluate(
-            self.cost_matrix, self.N_uav, self.N_task, self.uav_max_ranges, individual
+            self.cost_matrix, self.N_uav, self.N_task, self.uav_max_ranges, individual,
+            distance_matrix=self.dist_matrix, close_loop=self.close_loop,
         )
 
     # ———— 约束感知适应度 (Zhao et al. 2012, Eq. 23) ————
@@ -292,6 +306,8 @@ class DiscreteDESolver:
             plan_fn=self._plan_for_seq if self._energy_enabled else None,
             energy_enabled=self._energy_enabled,
             energy_per_meter=self.config.energy_per_meter,
+            distance_matrix=self.dist_matrix,
+            close_loop=self.close_loop,
         )
 
     # ———— 适应度 ————
@@ -375,6 +391,7 @@ def de_allocate(
     stations: list | None = None,
     sigma: float | None = None,
     energy_strategy: str = "dp",
+    close_loop: bool = True,
     **kwargs,
 ) -> tuple[list[TaskAllocation], list[str], list[RechargePlan]]:
     """差分进化任务分配 — 与 hungarian/auction 同签名
@@ -403,6 +420,7 @@ def de_allocate(
         stations=stations,
         sigma=sigma,
         energy_strategy=energy_strategy,
+        close_loop=close_loop,
     )
     allocation, _stats = solver.solve()
 
