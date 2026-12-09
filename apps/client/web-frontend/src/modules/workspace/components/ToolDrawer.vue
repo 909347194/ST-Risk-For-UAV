@@ -122,12 +122,7 @@
 
         <div class="row between">
           <button class="mini-btn" @click="addTask">+ 添加任务点</button>
-          <select v-model="allocAlgorithm" class="select algo-select">
-            <option value="hungarian">hungarian</option>
-            <option value="auction">auction</option>
-            <option value="de">de</option>
-            <option value="cw">cw</option>
-          </select>
+          <span class="algo-hint">算法自动选择</span>
         </div>
 
         <button class="btn primary wide" :disabled="mission.busy === 'allocate'" @click="runAllocate">
@@ -317,14 +312,8 @@ const tabs = [
 
 const active = ref<(typeof tabs)[number]['key']>('plan');
 const localError = ref('');
-// 和对话链路共用同一个算法选择，避免「工具里选了 cw，对话还是 hungarian」
-const allocAlgorithm = computed({
-  get: () => mission.draft.allocationAlgorithm,
-  set: (value: string) => {
-    mission.draft.allocationAlgorithm = value as typeof mission.draft.allocationAlgorithm;
-    void mission.persist();
-  },
-});
+/** 分配算法不给用户选：后端 `auto` 会按场景决定（一架一趟优先、机不够分才串飞） */
+const ALLOC_ALGORITHM = 'auto' as const;
 const payloadWeight = ref(2);
 const reserve = ref(0.2);
 const weather = ref(0);
@@ -406,13 +395,13 @@ async function runAllocate() {
     await mission.runAllocation({
       uavs: fleet.uavs,
       tasks: payloadTasks,
-      algorithm: allocAlgorithm.value,
+      algorithm: ALLOC_ALGORITHM,
       energy_strategy: 'none',
     });
     await session.log({
       action: '任务分配',
       status: 'ok',
-      detail: `${payloadTasks.length} 任务 / ${allocAlgorithm.value}`,
+      detail: `${payloadTasks.length} 任务 / 算法自动`,
     });
   } catch (err) {
     localError.value = errorText(err);
@@ -769,8 +758,9 @@ watch(
 .task-row .input {
   flex: 1;
 }
-.algo-select {
-  width: 132px;
+.algo-hint {
+  font-size: var(--fs-xs);
+  color: var(--muted);
 }
 .unassigned {
   font-size: var(--fs-xs);

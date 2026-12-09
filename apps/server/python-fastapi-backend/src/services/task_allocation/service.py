@@ -2,7 +2,12 @@
 
 from src.domain.models import UAV, Task, TaskAllocation, SortiePlan
 from src.algorithms import get_algorithm, list_algorithms, AlgorithmCategory
-from src.algorithms.task_allocation._common import capability_reasons, spread_to_all_uavs
+from src.algorithms.task_allocation._common import (
+    capability_mask,
+    capability_reasons,
+    merge_same_uav_routes,
+    spread_to_all_uavs,
+)
 from src.algorithms.task_allocation.energy import RechargePlan
 from src.utils.utils import distance
 
@@ -179,12 +184,16 @@ def allocate_full(
     sigma: float | None = None,
     energy_strategy: str = "auto",
     require_all_uavs: bool = False,
+    merge_routes: bool = False,
 ) -> tuple[list[TaskAllocation], list[str], list[RechargePlan], list[SortiePlan], dict[str, list[str]]]:
     """分配 + 架次 + 未分配原因，一次返回（端点与前端用这个）
 
     ``require_all_uavs``: 用户点名了架数时置 True。cw/de 会为省代价把多个点串给
     同一架机、让另一架闲置，而"派三架"是**出勤要求**不是上限——此时把串飞里
     多出来的任务匀给闲置机（``spread_to_all_uavs``），搬不动就保持原样。
+
+    ``merge_routes``: 把同一架机的多条路线并成一趟（电量/载荷允许时），
+    避免出现"3 架机出 4 条航线"。
     """
     allocations, unassigned, plans = _run(
         uavs, tasks, algorithm, params, stations, sigma, energy_strategy
@@ -192,8 +201,67 @@ def allocate_full(
     epm = float((params or {}).get("energy_per_meter", 0.1))
     if require_all_uavs:
         spread_to_all_uavs(uavs, tasks, allocations, energy_per_meter=epm)
+    if merge_routes:
+        merge_same_uav_routes(uavs, tasks, allocations, energy_per_meter=epm)
     sorties = build_sorties(uavs, tasks, allocations, energy_per_meter=epm)
     reasons = build_unassigned_reasons(
         uavs, tasks, unassigned, energy_per_meter=epm
     )
     return allocations, unassigned, plans, sorties, reasons
+
+
+# ── 自动选算法：算法是手段，不该让用户选 ─────────────────────────────
+
+def allocate_auto(
+    uavs: list[UAV],
+    tasks: list[Task],
+    params: dict | None = None,
+    stations: list | None = None,
+    sigma: float | None = None,
+    energy_strategy: str = "auto",
+    require_all_uavs: bool = True,
+) -> tuple[str, list[TaskAllocation], list[str], list[RechargePlan], list[SortiePlan], dict[str, list[str]]]:
+    """按场景自动挑算法，返回 (实际用的算法, 分配, 未分配, 补给, 架次, 原因)
+
+    规则只有一条，但按**结果**判断而不是按名字猜：
+
+    1. 先用 ``hungarian``（一架机一趟，最快也最可解释）；
+    2. 如果剩下任务，先看它们是不是**谁都飞不了**——那是载荷/电量/时限的硬约束，
+       串飞只会更糟，直接保留 hungarian 的结论并如实报原因；
+    3. 只有"有机能飞、只是机不够分"（运力不足）时，才换 ``cw`` 串飞；
+       串飞后未分配更少才采纳，否则仍用 hungarian。
+
+    这样用户不需要理解"差分进化"是什么，也不必为选错算法负责：能派满就派满，
+    派不满就给出逐机原因。
+    """
+    epm = float((params or {}).get("energy_per_meter", 0.1))
+
+    def run(algorithm: str):
+        return allocate_full(
+            uavs, tasks, algorithm, params, stations, sigma,
+            energy_strategy, require_all_uavs, merge_routes=True,
+        )
+
+    allocations, unassigned, plans, sorties, reasons = run("hungarian")
+    if not unassigned:
+        return "hungarian", allocations, unassigned, plans, sorties, reasons
+
+    # 剩下的是不是硬约束不可行？只要有一个点"有机能飞"，就值得试串飞
+    task_idx = {t.id: j for j, t in enumerate(tasks)}
+    mask = capability_mask(
+        uavs, tasks,
+        energy_per_meter=epm,
+        payload_margin_ratio=params.get("payload_margin_ratio", 0.1) if params else 0.1,
+    )
+    capacity_bound = any(
+        mask[:, task_idx[tid]].any()
+        for tid in unassigned
+        if tid in task_idx
+    )
+    if not capacity_bound:
+        return "hungarian", allocations, unassigned, plans, sorties, reasons
+
+    cw_alloc, cw_unassigned, cw_plans, cw_sorties, cw_reasons = run("cw")
+    if len(cw_unassigned) < len(unassigned):
+        return "cw", cw_alloc, cw_unassigned, cw_plans, cw_sorties, cw_reasons
+    return "hungarian", allocations, unassigned, plans, sorties, reasons

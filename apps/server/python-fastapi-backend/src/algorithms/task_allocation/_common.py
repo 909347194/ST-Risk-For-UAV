@@ -276,6 +276,90 @@ def selection_penalty(
 
 # ── 出勤均衡：点名的每架机都要有一趟 ────────────────────────────────
 
+def _route_distance(uav: UAV, items: list[TaskAllocation], task_by_id: dict[str, Task]) -> float:
+    """基地 → 各点（按 route_seq）→ 基地 的总距离"""
+    points = [uav.position]
+    for alloc in items:
+        task = task_by_id.get(alloc.task_id)
+        if task is not None:
+            points.append(task.position)
+    total = 0.0
+    for i in range(len(points) - 1):
+        total += distance(points[i], points[i + 1])
+    return total + (distance(points[-1], uav.position) if len(points) > 1 else 0.0)
+
+
+def merge_same_uav_routes(
+    uavs: list[UAV],
+    tasks: list[Task],
+    allocations: list[TaskAllocation],
+    *,
+    energy_per_meter: float = 0.1,
+    sigma_ratio: float = 0.1,
+    payload_margin_ratio: float = 0.1,
+) -> list[TaskAllocation]:
+    """把同一架机的多条路线并成一趟（电量与载荷允许时）
+
+    cw 偶发不合并：同一架机挂着两三条单点路线，界面上就成了"3 架机出 4 条航线"。
+    单基站模型下一架机先后飞两趟，等价于串飞一趟——只要总能耗与载荷装得下。
+
+    装不下就不合并，保持原样（宁可多一趟，也不编出一条飞不回来的航线）。
+    """
+    if not allocations:
+        return allocations
+
+    uav_by_id = {u.id: u for u in uavs}
+    task_by_id = {t.id: t for t in tasks}
+
+    routes: dict[tuple[str, str], list[TaskAllocation]] = {}
+    for alloc in allocations:
+        key = (alloc.uav_id, alloc.route_id or f"{alloc.uav_id}#0")
+        routes.setdefault(key, []).append(alloc)
+    for items in routes.values():
+        items.sort(key=lambda a: a.route_seq)
+
+    by_uav: dict[str, list[tuple[str, str]]] = {}
+    for key in routes:
+        by_uav.setdefault(key[0], []).append(key)
+
+    for uav_id, keys in by_uav.items():
+        uav = uav_by_id.get(uav_id)
+        if uav is None or len(keys) < 2:
+            continue
+        payload_limit = uav.max_payload * (1.0 - payload_margin_ratio)
+        sigma = sigma_ratio * uav.battery
+        merged_any = True
+        while merged_any and len(keys) > 1:
+            merged_any = False
+            for i in range(len(keys)):
+                for j in range(i + 1, len(keys)):
+                    first, second = routes[keys[i]], routes[keys[j]]
+                    merged = sorted(first + second, key=lambda a: a.route_seq)
+                    payload = sum(
+                        task_by_id[a.task_id].payload_weight
+                        for a in merged
+                        if a.task_id in task_by_id
+                    )
+                    if payload > payload_limit + 1e-9:
+                        continue
+                    need = _route_distance(uav, merged, task_by_id) * energy_per_meter + sigma
+                    if need > uav.battery + 1e-9:
+                        continue
+                    keep = keys[i]
+                    routes.pop(keys[j])
+                    for k, alloc in enumerate(merged):
+                        alloc.route_id = keep[1]
+                        alloc.route_seq = k
+                        alloc.uav_id = uav_id
+                    routes[keep] = merged
+                    keys.pop(j)
+                    merged_any = True
+                    break
+                if merged_any:
+                    break
+    return allocations
+
+
 def spread_to_all_uavs(
     uavs: list[UAV],
     tasks: list[Task],

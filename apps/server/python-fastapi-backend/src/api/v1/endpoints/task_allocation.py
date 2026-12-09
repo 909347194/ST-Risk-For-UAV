@@ -22,19 +22,42 @@ router = APIRouter()
 
 @router.post("/allocate", response_model=AllocateResponse)
 async def allocate_tasks(req: AllocateRequest) -> AllocateResponse:
-    """提交任务分配请求"""
+    """提交任务分配请求
+
+    ``algorithm="auto"``（前端默认）时按场景自动挑：先一架一趟，机不够分才串飞。
+    响应里的 ``algorithm_used`` 是**实际用的**算法，不是请求值。
+    """
     started = time.perf_counter()
     try:
-        allocations, unassigned, plans, sorties, reasons = service.allocate_full(
-            uavs=req.uavs,
-            tasks=req.tasks,
-            algorithm=req.algorithm,
-            params=req.params,
-            stations=req.stations,
-            sigma=req.sigma,
-            energy_strategy=req.energy_strategy,
-            require_all_uavs=req.require_all_uavs,
-        )
+        if req.algorithm == "auto":
+            (
+                algorithm_used,
+                allocations,
+                unassigned,
+                plans,
+                sorties,
+                reasons,
+            ) = service.allocate_auto(
+                uavs=req.uavs,
+                tasks=req.tasks,
+                params=req.params,
+                stations=req.stations,
+                sigma=req.sigma,
+                energy_strategy=req.energy_strategy,
+                require_all_uavs=req.require_all_uavs,
+            )
+        else:
+            allocations, unassigned, plans, sorties, reasons = service.allocate_full(
+                uavs=req.uavs,
+                tasks=req.tasks,
+                algorithm=req.algorithm,
+                params=req.params,
+                stations=req.stations,
+                sigma=req.sigma,
+                energy_strategy=req.energy_strategy,
+                require_all_uavs=req.require_all_uavs,
+            )
+            algorithm_used = req.algorithm
     # 算法不存在、算法参数非法（uav_max_ranges 长度、energy_strategy、sigma 等）
     # — 均为客户端错误，须回传 400 而非 500
     except (AlgorithmNotFoundError, ValueError) as e:
@@ -43,7 +66,7 @@ async def allocate_tasks(req: AllocateRequest) -> AllocateResponse:
     repo = result_repo("allocation")
     if repo is not None:
         await repo.save_run(
-            algorithm=req.algorithm,
+            algorithm=algorithm_used,
             params=req.params,
             uav_count=len(req.uavs),
             task_count=len(req.tasks),
@@ -56,7 +79,7 @@ async def allocate_tasks(req: AllocateRequest) -> AllocateResponse:
         allocations=allocations,
         unassigned_tasks=unassigned,
         unassigned_reasons=reasons,
-        algorithm_used=req.algorithm,
+        algorithm_used=algorithm_used,
         sorties=[SortiePlanOut(**s.model_dump()) for s in sorties],
         recharge_plans=[to_recharge_plan_out(p) for p in plans],
     )

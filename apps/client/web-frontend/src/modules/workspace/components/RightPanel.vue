@@ -132,7 +132,7 @@
           <span v-if="mission.activeRoute.returnHome" class="tag warn">含返航</span>
         </div>
         <div v-else-if="mission.allocation" class="alloc-line">
-          <span class="tag ok">{{ mission.allocation.algorithm_used }}</span>
+          <span class="tag ok">{{ algoLabel(mission.allocation.algorithm_used) }}</span>
           <span>已分配 {{ mission.allocation.allocations.length }} 条</span>
           <span v-if="mission.allocation.unassigned_tasks.length" class="tag danger">
             未分配 {{ mission.allocation.unassigned_tasks.length }}
@@ -145,13 +145,12 @@
       <div class="block">
         <div class="block-head">
           <span>分配算法</span>
+          <span class="head-count">系统自动</span>
         </div>
-        <select v-model="mission.draft.allocationAlgorithm" class="select sm">
-          <option value="hungarian">hungarian（匈牙利）</option>
-          <option value="auction">auction（拍卖）</option>
-          <option value="cw">cw（Clarke-Wright）</option>
-          <option value="de">de（差分进化）</option>
-        </select>
+        <p class="algo-note">
+          一架机一趟优先；任务比机多时自动改用串飞，飞不动的点如实列入未分配。
+          <span v-if="mission.allocation">本次用的是 {{ algoLabel(mission.allocation.algorithm_used) }}。</span>
+        </p>
       </div>
 
       <div class="block">
@@ -321,6 +320,17 @@ const busyText = computed(() => {
 
 /** 最近 8 条落盘的操作日志（倒序，最新在上） */
 const recentEvents = computed(() => [...session.events].slice(-8).reverse());
+
+/** 算法代号 → 中文名：界面上不给用户选算法，只交代「系统这次用了什么」 */
+const ALGO_LABEL: Record<string, string> = {
+  auto: '自动',
+  hungarian: '匈牙利（一架一趟）',
+  auction: '拍卖',
+  cw: '串飞合并（Clarke-Wright）',
+  de: '串飞（差分进化）',
+  locked: '按你的指派锁定',
+};
+const algoLabel = (key?: string) => (key ? ALGO_LABEL[key] ?? key : '自动');
 
 function scrollToBottom() {
   void nextTick(() => {
@@ -525,6 +535,14 @@ function sendExample(text: string) {
   font-size: var(--fs-xs);
   color: var(--muted);
   word-break: break-word;
+}
+
+/* 算法不给用户选，只说明系统怎么定的 */
+.algo-note {
+  margin: 6px 0 0;
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+  color: var(--muted);
 }
 
 .action {

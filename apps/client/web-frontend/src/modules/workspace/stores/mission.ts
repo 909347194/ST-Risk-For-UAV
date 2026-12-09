@@ -128,8 +128,12 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     goal: { ...DEFAULT_GOAL },
     flightAltitude: 80,
     algorithm: 'astar' as 'astar' | 'rrt',
-    /** 任务分配算法：对话与工具面板共用同一份选择 */
-    allocationAlgorithm: 'hungarian' as 'hungarian' | 'auction' | 'de' | 'cw',
+    /**
+     * 任务分配算法：默认 `auto`，由后端按场景自动选（一架一趟优先、机不够分才串飞）。
+     * 不给用户选——用户选它会直接改变"有几个点去不了"，那不是用户该承担的决定。
+     * 只有用户在话里明确点名算法（"用匈牙利"）时才按他说的走。
+     */
+    allocationAlgorithm: 'auto' as 'auto' | 'hungarian' | 'auction' | 'de' | 'cw',
     speed: 12,
     searchMargin: 150,
     taskId: 'task-01',
@@ -1924,7 +1928,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       if (savedDraft.goal) draft.goal = savedDraft.goal;
       if (savedDraft.flightAltitude) draft.flightAltitude = savedDraft.flightAltitude;
       if (savedDraft.algorithm) draft.algorithm = savedDraft.algorithm;
-      if (savedDraft.allocationAlgorithm) draft.allocationAlgorithm = savedDraft.allocationAlgorithm;
+      // 旧版本会把上次选的分配算法存进 draft，一旦选过 de 就静默沿用。
+      // 现在算法由系统自动选，忽略历史值（也不清理，避免误删其他草稿字段）。
       if (savedDraft.speed) draft.speed = savedDraft.speed;
       if (savedDraft.searchMargin) draft.searchMargin = savedDraft.searchMargin;
     }
