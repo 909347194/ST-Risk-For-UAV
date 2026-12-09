@@ -125,6 +125,7 @@ def hungarian_allocate(
     round_trip: bool = True,
     energy_per_meter: float = 0.1,
     sigma_ratio: float = 0.1,
+    payload_margin_ratio: float = 0.1,
     **kwargs,
 ) -> tuple[list[TaskAllocation], list[str]]:
     """使用匈牙利算法进行任务分配
@@ -164,6 +165,7 @@ def hungarian_allocate(
             uavs, tasks,
             energy_per_meter=energy_per_meter,
             sigma_ratio=sigma_ratio,
+            payload_margin_ratio=payload_margin_ratio,
         )
         # 新建矩阵，不改调用方传入的对象
         cost_matrix = [

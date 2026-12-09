@@ -120,13 +120,16 @@ def capability_mask(
     *,
     energy_per_meter: float = 0.1,
     sigma_ratio: float = 0.1,
+    payload_margin_ratio: float = 0.1,
     close_loop: bool = True,
 ) -> np.ndarray:
     """(N_uav, N_task) 布尔矩阵：True = 这架机单独执行这个任务可行
 
     三条**硬约束**（任何一条不满足即 False）：
 
-    * 载荷：``task.payload_weight ≤ uav.max_payload``
+    * 载荷：``payload ≤ max_payload × (1 − payload_margin_ratio)`` —— 默认留 10%
+      余量，不允许"刚好卡边"。高原风、悬停、爬升都会吃余量，卡边等于把风险
+      留给现场；
     * 电量：``往返能耗 + σ ≤ battery``，σ = ``sigma_ratio × battery``
     * 时限：``往返时长 ≤ task.time_limit``（未给时限不判）
 
@@ -139,11 +142,12 @@ def capability_mask(
     tol = 1e-9
     for i, uav in enumerate(uavs):
         sigma = sigma_ratio * uav.battery
+        payload_limit = uav.max_payload * (1.0 - payload_margin_ratio)
         for j, task in enumerate(tasks):
             d = distance(uav.position, task.position)
             if close_loop:
                 d *= 2.0
-            if task.payload_weight > uav.max_payload + tol:
+            if task.payload_weight > payload_limit + tol:
                 mask[i, j] = False
             elif d * energy_per_meter + sigma > uav.battery + tol:
                 mask[i, j] = False
@@ -158,6 +162,7 @@ def capability_reasons(
     *,
     energy_per_meter: float = 0.1,
     sigma_ratio: float = 0.1,
+    payload_margin_ratio: float = 0.1,
     close_loop: bool = True,
 ) -> list[str]:
     """逐条说明为什么这架机执行不了这个任务；空列表 = 可行
@@ -169,8 +174,12 @@ def capability_reasons(
     d = distance(uav.position, task.position)
     if close_loop:
         d *= 2.0
-    if task.payload_weight > uav.max_payload + 1e-9:
-        reasons.append(f"超载：需 {task.payload_weight:.1f} kg > 载 {uav.max_payload:.1f} kg")
+    payload_limit = uav.max_payload * (1.0 - payload_margin_ratio)
+    if task.payload_weight > payload_limit + 1e-9:
+        reasons.append(
+            f"载荷余量不足：需 {task.payload_weight:.1f} kg > 可用 {payload_limit:.2f} kg"
+            f"（{uav.max_payload:.1f} kg 留 {payload_margin_ratio:.0%}）"
+        )
     need = d * energy_per_meter + sigma_ratio * uav.battery
     if need > uav.battery + 1e-9:
         reasons.append(f"电量不足：往返+余量需 {need:.0f} Wh > 电池 {uav.battery:.0f} Wh")
