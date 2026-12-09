@@ -231,9 +231,25 @@ export interface TaskAllocation {
   estimated_cost: number;
 }
 
+/** 一个架次：一次出航串飞若干点后返回基地（后端 /tasks/allocate 的 sorties） */
+export interface SortieOut {
+  uav_id: string;
+  task_ids: string[];
+  go_distance: number;
+  return_distance: number;
+  total_distance: number;
+  total_duration: number;
+  total_energy: number;
+  feasible: boolean;
+}
+
 export interface AllocationResult {
   allocations: TaskAllocation[];
   unassigned_tasks: string[];
+  /** 未分配原因：硬约束不可行 / 运力不足 */
+  unassigned_reasons?: Record<string, string[]>;
+  /** 架次：哪个机按什么顺序飞哪些点（旧后端可能没有） */
+  sorties?: SortieOut[];
   algorithm_used: string;
   recharge_plans: Array<{
     uav_id: string;

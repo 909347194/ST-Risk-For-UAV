@@ -1753,35 +1753,134 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       await persist();
     }
 
-    // 每个识别到的任务都进左侧任务栏；点它才显示对应无人机到该点的航线
-    const created: MissionTask[] = usable.map(({ task, lon, lat }) => {
-      const assignee = result.allocations.find((a) => a.task_id === task.id)?.uav_id ?? null;
-      const start = uavLonLat(assignee) ?? preferredStartLonLat() ?? { ...draft.start };
-      const alt = clampAlt(altOverride ?? task.position.z ?? draft.flightAltitude);
-      return addTask({
-        title: summarize([task], text),
-        kind: 'allocation',
-        instruction: text,
-        start: { ...start },
-        goal: { lon, lat },
-        alt,
-        uavId: assignee || fleet.selectedUavId || 'uav-01',
-        algorithm: draft.algorithm,
-        plan: null,
-        assignee,
-        status: 'ready',
-      });
+    // 投送只是过程：交付物是「每架机一条完整航线（去 + 返）」。
+    // 按架次逐条规划，单条失败只标记该架次，不拖垮其它架。
+    const usableById = new Map(usable.map((u) => [u.task.id, u]));
+    const stopOf = (u: { task: ParsedTask; lon: number; lat: number }) => ({
+      name: (u.task.place || u.task.name || '停靠点').split(/\s+/)[0],
+      lon: u.lon,
+      lat: u.lat,
+      x: u.task.position.x,
+      y: u.task.position.y,
+      alt: u.task.position.z > 0 ? clampAlt(u.task.position.z) : 0,
     });
 
-    const taskName = new Map(usable.map(({ task }) => [task.id, task.name]));
-    const lines = result.allocations.map(
-      (a) => `${a.uav_id} → ${taskName.get(a.task_id) ?? a.task_id}（代价 ${a.estimated_cost.toFixed(0)}）`,
+    // 架次优先用后端 sorties；老后端 / 锁定指派时按 allocations 归组
+    const sorties: Array<{ uav_id: string; task_ids: string[] }> = locked
+      ? locked.map((c) => ({ uav_id: c.uavId, task_ids: c.tasks.map((t) => t.id) }))
+      : result.sorties?.length
+        ? result.sorties.map((s) => ({ uav_id: s.uav_id, task_ids: s.task_ids }))
+        : result.allocations.reduce<Array<{ uav_id: string; task_ids: string[] }>>((acc, a) => {
+            const hit = acc.find((s) => s.uav_id === a.uav_id);
+            if (hit) hit.task_ids.push(a.task_id);
+            else acc.push({ uav_id: a.uav_id, task_ids: [a.task_id] });
+            return acc;
+          }, []);
+
+    const groupOf = (s: { task_ids: string[] }) =>
+      s.task_ids
+        .map((id) => usableById.get(id))
+        .filter((v): v is { task: ParsedTask; lon: number; lat: number } => Boolean(v));
+
+    beginPlanProgress(
+      sorties.map((s) => {
+        const items = groupOf(s);
+        const home = fleet.uavs.find((u) => u.id === s.uav_id)?.position ?? { x: 0, y: 0 };
+        let distance = 0;
+        let prev = { x: home.x, y: home.y };
+        for (const it of items) {
+          distance += Math.hypot(it.task.position.x - prev.x, it.task.position.y - prev.y);
+          prev = it.task.position;
+        }
+        if (items.length > 0) distance += Math.hypot(prev.x - home.x, prev.y - home.y);
+        return {
+          label: `${s.uav_id} → ${items.map((i) => i.task.name).join('、') || '无任务'}`,
+          distanceM: distance,
+        };
+      }),
     );
-    const unassigned = result.unassigned_tasks.length > 0 ? `\n未分配：${result.unassigned_tasks.join('、')}` : '';
+
+    const created: MissionTask[] = [];
+    const planned: string[] = [];
+    const failures: string[] = [];
+
+    for (let i = 0; i < sorties.length; i += 1) {
+      const s = sorties[i];
+      const items = groupOf(s);
+      if (items.length === 0) {
+        markPlanDone(i, false);
+        continue;
+      }
+      const start = uavLonLat(s.uav_id) ?? preferredStartLonLat() ?? { ...draft.start };
+      const alt = clampAlt(altOverride ?? items[0].task.position.z ?? draft.flightAltitude);
+      const stops = items.map(stopOf);
+      const title = `${s.uav_id}：${items.map((x) => x.task.name).join(' → ')}`;
+      markPlanRunning(i);
+      try {
+        const res = await nodeApi.planRoute({
+          modelId: fleet.modelId,
+          uavId: s.uav_id,
+          taskId: `alloc-${Date.now().toString(36)}-${i}`,
+          start: { ...start, alt },
+          stops: stops.map((x) => ({ lon: x.lon, lat: x.lat, alt: x.alt })),
+          returnToStart: true, // 投送按「必返航」口径
+          flightAltitude: alt,
+          searchMargin: draft.searchMargin,
+          algorithm: draft.algorithm,
+          speed: fleet.uavs.find((u) => u.id === s.uav_id)?.speed || draft.speed,
+        });
+        const route = toMissionRoute(res, stops);
+        markPlanDone(i, true);
+        created.push(
+          addTask({
+            title,
+            kind: 'route',
+            instruction: text,
+            start: { ...start },
+            goal: { lon: stops[stops.length - 1].lon, lat: stops[stops.length - 1].lat },
+            alt,
+            uavId: s.uav_id,
+            algorithm: draft.algorithm,
+            plan: null,
+            route,
+            assignee: s.uav_id,
+            status: 'ready',
+          }),
+        );
+        planned.push(
+          `${s.uav_id} → ${items.map((x) => x.task.name).join(' → ')} → 返航｜${fmtDistance(route.totalDistance)} · ${route.waypointCount} 航点`,
+        );
+      } catch (err) {
+        markPlanDone(i, false);
+        failures.push(`${s.uav_id} → ${items.map((x) => x.task.name).join(' → ')}：${errorText(err)}`);
+        created.push(
+          addTask({
+            title: `${title}（未规划）`,
+            kind: 'route',
+            instruction: text,
+            start: { ...start },
+            goal: { lon: stops[stops.length - 1].lon, lat: stops[stops.length - 1].lat },
+            alt,
+            uavId: s.uav_id,
+            algorithm: draft.algorithm,
+            plan: null,
+            assignee: s.uav_id,
+            status: 'failed',
+          }),
+        );
+      }
+    }
+    endPlanProgress();
+
+    const unassigned = result.unassigned_tasks.length > 0 ? `\n未分配任务：${result.unassigned_tasks.join('、')}` : '';
     const algoText = result.algorithm_used === 'locked' ? '按你的指派锁定（不重新分车）' : result.algorithm_used;
     session.pushMessage(
       'assistant',
-      `识别到 ${usable.length} 个任务（${usable.map(({ task }) => `${task.name}/${PRIORITY_TEXT[task.priority] ?? task.priority}`).join('、')}），${algoText}。\n${lines.join('\n')}${unassigned}\n已加入左侧任务栏，点任意一条即可查看该任务的航线。`,
+      `投送完成：${sorties.length} 架机、${usable.length} 个点，${algoText}。\n` +
+        (planned.length > 0 ? `已生成航线：\n${planned.join('\n')}` : '没有生成任何航线。') +
+        (failures.length > 0 ? `\n未规划：\n${failures.join('\n')}` : '') +
+        unassigned +
+        '\n左侧每条都是一整条航线（含返航），点开即可查看。',
       'allocate',
       { allocations: result.allocations.length, unassigned: result.unassigned_tasks.length, algorithm: result.algorithm_used },
     );
