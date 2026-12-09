@@ -20,6 +20,8 @@ class UAVModel(Base):
     max_payload = Column(Float, nullable=False)
     battery = Column(Float, nullable=False)
     status = Column(String, nullable=False, default='idle')
+    # 所属基站；NULL = 使用机队默认基站（单基站场景下等价）
+    base_id = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(),
                         onupdate=func.now(), nullable=False)
