@@ -77,3 +77,76 @@ def build_energy_matrix(
 ) -> np.ndarray:
     """能耗矩阵 (Wh) = 纯距离 × energy_per_meter，供能量层使用"""
     return build_distance_matrix(uavs, tasks, stations) * energy_per_meter
+
+
+#: 不可行配对的代价。必须远大于任何真实距离，又不能大到让匈牙利求和溢出。
+BIG_COST = 1e9
+
+
+def route_total_distance(
+    cost_matrix: np.ndarray,
+    n_uav: int,
+    n_task: int,
+    uav_idx: int,
+    route: list[int],
+    close_loop: bool = True,
+) -> float:
+    """一条路线的飞行距离；``close_loop=True`` 时含返程回到该机所在位置
+
+    矩阵索引约定同 ``build_cost_matrix``：0..N_uav-1 为 UAV，其后为任务。
+    单任务（k=1）且 close_loop=True 时退化为往返 ``2d``，与"一定要飞回来"一致。
+
+    ``close_loop=False`` 保留旧的开环口径，仅供既有调用与回归测试对照。
+
+    **矩阵口径**：做航程/能量判定必须传 ``build_distance_matrix``（纯距离）的结果。
+    ``build_cost_matrix`` 对指向任务的列乘了优先级权重，拿它算航程会把 urgent
+    任务的距离放大 3 倍，把本来可行的任务误判成飞不到。
+    """
+    if not route:
+        return 0.0
+    total = 0.0
+    current = uav_idx
+    for tid in route:
+        total += float(cost_matrix[current, n_uav + tid])
+        current = n_uav + tid
+    if close_loop:
+        total += float(cost_matrix[current, uav_idx])
+    return total
+
+
+def capability_mask(
+    uavs: list[UAV],
+    tasks: list[Task],
+    *,
+    energy_per_meter: float = 0.1,
+    sigma_ratio: float = 0.1,
+    close_loop: bool = True,
+) -> np.ndarray:
+    """(N_uav, N_task) 布尔矩阵：True = 这架机单独执行这个任务可行
+
+    三条**硬约束**（任何一条不满足即 False）：
+
+    * 载荷：``task.payload_weight ≤ uav.max_payload``
+    * 电量：``往返能耗 + σ ≤ battery``，σ = ``sigma_ratio × battery``
+    * 时限：``往返时长 ≤ task.time_limit``（未给时限不判）
+
+    这一层只管"单任务单独往返"；串飞后的总能耗/总时长由
+    ``clarke_wright.capacity.feasible`` 与 DE 适应度按**整条路线**再判。
+    两层不能合并：只做本层会放过超航程的串飞，只做路线层会让匈牙利
+    把不可行对当正常代价去匹配。
+    """
+    mask = np.ones((len(uavs), len(tasks)), dtype=bool)
+    tol = 1e-9
+    for i, uav in enumerate(uavs):
+        sigma = sigma_ratio * uav.battery
+        for j, task in enumerate(tasks):
+            d = distance(uav.position, task.position)
+            if close_loop:
+                d *= 2.0
+            if task.payload_weight > uav.max_payload + tol:
+                mask[i, j] = False
+            elif d * energy_per_meter + sigma > uav.battery + tol:
+                mask[i, j] = False
+            elif task.time_limit is not None and d / uav.speed > task.time_limit + tol:
+                mask[i, j] = False
+    return mask
