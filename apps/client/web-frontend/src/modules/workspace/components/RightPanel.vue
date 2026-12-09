@@ -1,117 +1,39 @@
 <template>
-  <aside class="right-panel">
-    <section class="block">
-      <div class="block-head">
-        <span>调度情况</span>
-        <span v-if="mission.busy" class="tag warn">{{ busyText }}</span>
+  <aside class="right-panel" :class="{ floating, open }">
+    <!-- 状态条：任何标签页下都能一眼看到模型 / 机队 / 忙碌态 -->
+    <div class="status-strip">
+      <div class="strip-item">
+        <span class="strip-label">空域</span>
+        <span class="strip-value ellipsis" :title="fleet.model?.name">{{ fleet.model?.name ?? '未加载' }}</span>
       </div>
-
-      <div class="mini-grid">
-        <div class="mini">
-          <span class="mini-label">空域模型</span>
-          <span class="mini-value ellipsis">{{ fleet.model?.name ?? '未加载' }}</span>
-        </div>
-        <div class="mini">
-          <span class="mini-label">机队</span>
-          <span class="mini-value">{{ fleet.uavs.length }} 架 · 待命 {{ fleet.readyCount }}</span>
-        </div>
+      <div class="strip-item">
+        <span class="strip-label">机队</span>
+        <span class="strip-value">{{ fleet.uavs.length }} 架 · 待命 {{ fleet.readyCount }}</span>
       </div>
+      <span v-if="mission.busy" class="tag warn">{{ busyText }}</span>
+      <button v-if="floating" class="icon-btn sm" title="关闭面板" aria-label="关闭面板" @click="$emit('close')">
+        ×
+      </button>
+    </div>
 
-      <div class="algo-row">
-        <span class="algo-label">分配算法</span>
-        <select v-model="mission.draft.allocationAlgorithm" class="select algo-select">
-          <option value="hungarian">hungarian</option>
-          <option value="auction">auction</option>
-          <option value="cw">cw</option>
-          <option value="de">de</option>
-        </select>
-      </div>
+    <div class="tabs" role="tablist">
+      <button
+        v-for="tab in tabs"
+        :key="tab.key"
+        role="tab"
+        :aria-selected="ui.panelTab === tab.key"
+        :class="{ active: ui.panelTab === tab.key }"
+        @click="ui.panelTab = tab.key"
+      >
+        {{ tab.label }}
+        <span v-if="tab.key === 'fleet'" class="tab-count">{{ fleet.uavs.length }}</span>
+        <span v-if="tab.key === 'dispatch' && mission.routeStats" class="tab-dot"></span>
+      </button>
+    </div>
 
-      <div v-if="mission.lastAction" class="action" :class="mission.lastAction.status">
-        <div class="action-top">
-          <span class="dot" :class="mission.lastAction.status === 'ok' ? 'ok' : 'danger'"></span>
-          <span class="action-title">{{ mission.lastAction.title }}</span>
-          <span class="action-time mono">{{ fmtTime(mission.lastAction.ts) }}</span>
-        </div>
-        <div class="action-detail">{{ mission.lastAction.detail }}</div>
-      </div>
-
-      <div v-if="mission.routeStats" class="metrics">
-        <div class="metric">
-          <span>航程</span>
-          <b>{{ fmtDistance(mission.routeStats.distance) }}</b>
-        </div>
-        <div class="metric">
-          <span>预计</span>
-          <b>{{ fmtDuration(mission.routeStats.duration) }}</b>
-        </div>
-        <div class="metric">
-          <span>航点</span>
-          <b>{{ mission.routeStats.waypoints }}</b>
-        </div>
-        <div class="metric">
-          <span>高度</span>
-          <b>{{ mission.routeStats.alt || '—' }} m</b>
-        </div>
-      </div>
-
-      <div v-if="mission.activeRoute" class="alloc-line">
-        <span class="tag ok">{{ mission.activeRoute.algorithm }}</span>
-        1 架 · {{ mission.routeStats?.stops ?? 0 }} 个停靠点
-        <span v-if="mission.activeRoute.returnHome" class="tag warn">含返航</span>
-      </div>
-
-      <div v-else-if="mission.allocation" class="alloc-line">
-        <span class="tag ok">{{ mission.allocation.algorithm_used }}</span>
-        已分配 {{ mission.allocation.allocations.length }} 条
-        <span v-if="mission.allocation.unassigned_tasks.length" class="tag danger">
-          未分配 {{ mission.allocation.unassigned_tasks.length }}
-        </span>
-      </div>
-
-      <div v-if="mission.mapNotice" class="clearance mono">{{ mission.mapNotice }}</div>
-    </section>
-
-    <section class="block fleet-block">
-      <div class="block-head">
-        <span>无人机状态</span>
-        <div class="head-actions">
-          <button class="link" @click="$emit('add-uav')">加入</button>
-          <button class="link" @click="$emit('refresh-fleet')">刷新</button>
-        </div>
-      </div>
-      <div class="fleet-list">
-        <button
-          v-for="uav in fleet.uavs"
-          :key="uav.id"
-          class="fleet-item"
-          :class="{ active: uav.id === fleet.selectedUavId }"
-          @click="fleet.selectedUavId = uav.id"
-        >
-          <span class="dot" :class="statusDot(uav.status)"></span>
-          <span class="fleet-id ellipsis">{{ uav.id }}</span>
-          <span class="tag" :class="statusTag(uav.status)">{{ STATUS_TEXT[uav.status] ?? uav.status }}</span>
-          <span class="battery">
-            <i><em :style="{ width: batteryPct(uav.battery) + '%' }"></em></i>
-            <span class="mono">{{ Math.round(uav.battery) }}</span>
-          </span>
-          <span class="edit" title="更改无人机" @click.stop="$emit('edit-uav', uav.id)">
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M4 20h4L20 8l-4-4L4 16v4Z" stroke-linejoin="round" />
-            </svg>
-          </span>
-        </button>
-        <div v-if="fleet.uavs.length === 0" class="empty">未读到无人机</div>
-      </div>
-    </section>
-
-    <section class="chat">
-      <div class="block-head chat-head">
-        <span>对话</span>
-        <span class="chat-model ellipsis">{{ mission.parseResult?.model ?? '自然语言 → 任务 / 航线' }}</span>
-      </div>
-
-      <div ref="scrollRef" class="messages">
+    <!-- 对话 -->
+    <section v-if="ui.panelTab === 'chat'" class="tab-body chat">
+      <div ref="scrollRef" class="messages scroll-y">
         <div v-if="session.messages.length === 0" class="welcome">
           <div class="welcome-title">直接说要做什么</div>
           <div class="welcome-sub">话里的地名会查 POI 库，再调规划 / 分配接口。</div>
@@ -120,12 +42,7 @@
           </button>
         </div>
 
-        <div
-          v-for="msg in session.messages"
-          :key="msg.id"
-          class="msg"
-          :class="[msg.role, msg.kind]"
-        >
+        <div v-for="msg in session.messages" :key="msg.id" class="msg" :class="[msg.role, msg.kind]">
           <div class="bubble">
             <div class="bubble-text">{{ msg.text }}</div>
             <div v-if="msg.meta" class="bubble-meta">
@@ -146,17 +63,140 @@
       <div class="composer">
         <textarea
           v-model="input"
-          class="composer-input"
+          class="textarea composer-input"
           rows="2"
           placeholder="例如：从布达拉宫飞往八廓街，高度 80 米"
           @keydown.enter.exact.prevent="send"
         ></textarea>
         <div class="composer-foot">
           <span class="hint">Enter 发送 · Shift+Enter 换行</span>
-          <button class="btn primary send" :disabled="mission.chatBusy || !input.trim()" @click="send">
+          <button class="btn primary sm send" :disabled="mission.chatBusy || !input.trim()" @click="send">
             发送
           </button>
         </div>
+      </div>
+    </section>
+
+    <!-- 调度 -->
+    <section v-else-if="ui.panelTab === 'dispatch'" class="tab-body dispatch scroll-y">
+      <div class="block">
+        <div class="block-head">
+          <span>航线指标</span>
+          <span v-if="mission.activeRoute" class="tag ok">{{ mission.activeRoute.algorithm }}</span>
+        </div>
+        <div v-if="mission.routeStats" class="metrics">
+          <div class="metric">
+            <span>航程</span>
+            <b>{{ fmtDistance(mission.routeStats.distance) }}</b>
+          </div>
+          <div class="metric">
+            <span>预计</span>
+            <b>{{ fmtDuration(mission.routeStats.duration) }}</b>
+          </div>
+          <div class="metric">
+            <span>航点</span>
+            <b>{{ mission.routeStats.waypoints }}</b>
+          </div>
+          <div class="metric">
+            <span>高度</span>
+            <b>{{ mission.routeStats.alt || '—' }} m</b>
+          </div>
+        </div>
+        <div v-else class="empty">还没有航线：在对话里说一句话，或用「工具 → 规划」</div>
+
+        <div v-if="mission.activeRoute" class="alloc-line">
+          <span>1 架 · {{ mission.routeStats?.stops ?? 0 }} 个停靠点</span>
+          <span v-if="mission.activeRoute.returnHome" class="tag warn">含返航</span>
+        </div>
+        <div v-else-if="mission.allocation" class="alloc-line">
+          <span class="tag ok">{{ mission.allocation.algorithm_used }}</span>
+          <span>已分配 {{ mission.allocation.allocations.length }} 条</span>
+          <span v-if="mission.allocation.unassigned_tasks.length" class="tag danger">
+            未分配 {{ mission.allocation.unassigned_tasks.length }}
+          </span>
+        </div>
+
+        <div v-if="mission.mapNotice" class="clearance mono">{{ mission.mapNotice }}</div>
+      </div>
+
+      <div class="block">
+        <div class="block-head">
+          <span>分配算法</span>
+        </div>
+        <select v-model="mission.draft.allocationAlgorithm" class="select sm">
+          <option value="hungarian">hungarian（匈牙利）</option>
+          <option value="auction">auction（拍卖）</option>
+          <option value="cw">cw（Clarke-Wright）</option>
+          <option value="de">de（差分进化）</option>
+        </select>
+      </div>
+
+      <div class="block">
+        <div class="block-head">
+          <span>最近操作</span>
+          <span class="head-count">{{ recentEvents.length }}</span>
+        </div>
+        <div v-if="mission.lastAction" class="action" :class="mission.lastAction.status">
+          <div class="action-top">
+            <span class="dot" :class="mission.lastAction.status === 'ok' ? 'ok' : 'danger'"></span>
+            <span class="action-title">{{ mission.lastAction.title }}</span>
+            <span class="action-time mono">{{ fmtTime(mission.lastAction.ts) }}</span>
+          </div>
+          <div class="action-detail">{{ mission.lastAction.detail }}</div>
+        </div>
+        <div v-if="recentEvents.length" class="event-list">
+          <div v-for="(event, index) in recentEvents" :key="index" class="event-row">
+            <span class="dot" :class="event.status === 'ok' ? 'ok' : 'danger'"></span>
+            <span class="event-action ellipsis">{{ event.action }}</span>
+            <span class="event-detail ellipsis">{{ event.detail }}</span>
+            <span class="event-time mono">{{ fmtTime(event.ts) }}</span>
+          </div>
+        </div>
+        <div v-else-if="!mission.lastAction" class="empty">暂无操作记录</div>
+      </div>
+    </section>
+
+    <!-- 机队 -->
+    <section v-else class="tab-body fleet scroll-y">
+      <div class="block-head fleet-head">
+        <span>无人机 · {{ fleet.uavs.length }} 架</span>
+        <div class="head-actions">
+          <button class="link" @click="$emit('add-uav')">加入</button>
+          <button class="link" :disabled="fleet.loading" @click="$emit('refresh-fleet')">刷新</button>
+        </div>
+      </div>
+
+      <div v-if="fleet.loading && fleet.uavs.length === 0" class="fleet-skeleton">
+        <div v-for="n in 4" :key="n" class="skeleton row-skeleton"></div>
+      </div>
+
+      <div v-else class="fleet-list">
+        <button
+          v-for="uav in fleet.uavs"
+          :key="uav.id"
+          class="fleet-item"
+          :class="{ active: uav.id === fleet.selectedUavId }"
+          @click="fleet.selectedUavId = uav.id"
+        >
+          <span class="dot" :class="statusMeta(uav.status).tone"></span>
+          <span class="fleet-id ellipsis">{{ uav.id }}</span>
+          <span class="tag" :class="statusMeta(uav.status).tone">{{ statusMeta(uav.status).text }}</span>
+          <span class="capacity mono" title="电池容量（不是剩余电量）">{{ Math.round(uav.battery) }} Wh</span>
+          <span
+            class="edit"
+            role="button"
+            tabindex="0"
+            title="更改无人机"
+            aria-label="更改无人机"
+            @click.stop="$emit('edit-uav', uav.id)"
+            @keydown.enter.stop="$emit('edit-uav', uav.id)"
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M4 20h4L20 8l-4-4L4 16v4Z" stroke-linejoin="round" />
+            </svg>
+          </span>
+        </button>
+        <div v-if="fleet.uavs.length === 0" class="empty">未读到无人机</div>
       </div>
     </section>
   </aside>
@@ -167,25 +207,32 @@ import { computed, nextTick, ref, watch } from 'vue';
 import { useSessionStore } from '../stores/session';
 import { useFleetStore } from '../stores/fleet';
 import { useMissionStore } from '../stores/mission';
-import { fmtDistance, fmtDuration, fmtTime, STATUS_TEXT } from '../lib/format';
+import { useUiStore, type PanelTab } from '../stores/ui';
+import { fmtDistance, fmtDuration, fmtTime, statusMeta } from '../lib/format';
 
+defineProps<{ floating: boolean; open: boolean }>();
 defineEmits<{
   'add-uav': [];
   'edit-uav': [id: string];
   'refresh-fleet': [];
+  close: [];
 }>();
 
 const session = useSessionStore();
 const fleet = useFleetStore();
 const mission = useMissionStore();
+const ui = useUiStore();
 
 const input = ref('');
 const scrollRef = ref<HTMLElement | null>(null);
 
-const examples = [
-  '从布达拉宫飞往八廓街，高度 80 米',
-  '派三架无人机去大昭寺',
+const tabs: Array<{ key: PanelTab; label: string }> = [
+  { key: 'chat', label: '对话' },
+  { key: 'dispatch', label: '调度' },
+  { key: 'fleet', label: '机队' },
 ];
+
+const examples = ['从布达拉宫飞往八廓街，高度 80 米', '派三架无人机去大昭寺'];
 
 const busyText = computed(() => {
   const map: Record<string, string> = {
@@ -199,24 +246,8 @@ const busyText = computed(() => {
   return map[mission.busy] ?? '处理中';
 });
 
-function statusDot(status: string) {
-  if (status === 'idle') return 'ok';
-  if (status === 'in_flight' || status === 'assigned') return 'warn';
-  if (status === 'maintenance' || status === 'offline') return 'danger';
-  return '';
-}
-
-function statusTag(status: string) {
-  if (status === 'in_flight') return 'ok';
-  if (status === 'assigned') return 'warn';
-  if (status === 'maintenance' || status === 'offline') return 'danger';
-  return '';
-}
-
-function batteryPct(value: number) {
-  const max = Math.max(1, ...fleet.uavs.map((u) => u.battery));
-  return Math.min(100, Math.round((value / max) * 100));
-}
+/** 最近 8 条落盘的操作日志（倒序，最新在上） */
+const recentEvents = computed(() => [...session.events].slice(-8).reverse());
 
 function scrollToBottom() {
   void nextTick(() => {
@@ -227,6 +258,12 @@ function scrollToBottom() {
 
 watch(() => session.messages.length, scrollToBottom);
 watch(() => mission.chatBusy, scrollToBottom);
+watch(
+  () => ui.panelTab,
+  (tab) => {
+    if (tab === 'chat') scrollToBottom();
+  },
+);
 
 function send() {
   const text = input.value.trim();
@@ -243,8 +280,8 @@ function sendExample(text: string) {
 
 <style scoped>
 .right-panel {
-  width: 372px;
-  flex: 0 0 372px;
+  width: var(--right-w);
+  flex: 0 0 var(--right-w);
   height: 100%;
   background: var(--panel);
   border-left: 1px solid var(--line);
@@ -252,276 +289,345 @@ function sendExample(text: string) {
   flex-direction: column;
   min-height: 0;
 }
-.block {
-  padding: 12px 14px;
+/* 窄屏：右栏改成浮层，默认收起，由顶栏「面板」按钮开关 */
+.right-panel.floating {
+  position: fixed;
+  top: var(--topbar-h);
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+  box-shadow: var(--shadow-lg);
+  transform: translateX(100%);
+  transition: transform 0.22s var(--ease);
+}
+.right-panel.floating.open {
+  transform: translateX(0);
+}
+
+.status-strip {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: 10px 14px;
   border-bottom: 1px solid var(--line);
+  background: var(--panel-soft);
+}
+.strip-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 0;
+}
+.strip-label {
+  flex: 0 0 auto;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+.strip-value {
+  min-width: 0;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+.tabs {
+  display: flex;
+  gap: 2px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.tabs button {
+  flex: 1 1 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  transition:
+    background var(--dur) var(--ease),
+    color var(--dur) var(--ease);
+}
+.tabs button:hover {
+  background: var(--panel-sunken);
+}
+.tabs button.active {
+  background: var(--brand-soft);
+  color: var(--brand);
+  font-weight: 600;
+}
+.tab-count {
+  font-size: var(--fs-xs);
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: var(--r-full);
+  background: var(--panel-sunken);
+  color: var(--text-2);
+}
+.tabs button.active .tab-count {
+  background: rgba(37, 99, 235, 0.14);
+  color: var(--brand);
+}
+.tab-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--ok);
+}
+
+.tab-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.block {
+  padding: var(--sp-3) 14px;
+  border-bottom: 1px solid var(--line);
+}
+.block:last-child {
+  border-bottom: 0;
 }
 .block-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 11.5px;
+  gap: var(--sp-2);
+  font-size: var(--fs-xs);
   font-weight: 600;
   color: var(--text-2);
-  margin-bottom: 8px;
+  margin-bottom: var(--sp-2);
 }
-.mini-grid {
+.head-count {
+  font-weight: 400;
+  color: var(--muted);
+}
+.head-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.metrics {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: repeat(4, 1fr);
   gap: 6px;
 }
-.algo-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 6px;
-}
-.algo-label {
-  flex: 0 0 auto;
-  font-size: 11px;
-  color: var(--muted);
-}
-.algo-select {
-  height: 26px;
-  width: auto;
-  min-width: 96px;
-  flex: 0 0 auto;
-  font-size: 11.5px;
-  padding: 0 6px;
-}
-.mini {
+.metric {
   background: var(--panel-soft);
   border: 1px solid var(--line);
-  border-radius: 9px;
-  padding: 7px 9px;
+  border-radius: var(--r-md);
+  padding: 6px 7px;
   display: flex;
-  flex-direction: row;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  flex-direction: column;
+  gap: 2px;
   min-width: 0;
 }
-.mini-label {
-  font-size: 10px;
+.metric span {
+  font-size: var(--fs-xs);
   color: var(--muted);
 }
-.mini-value {
-  font-size: 11.5px;
-  font-weight: 500;
-  text-align: right;
-  min-width: 0;
+.metric b {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
+.alloc-line {
+  margin-top: var(--sp-2);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.clearance {
+  margin-top: var(--sp-2);
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  word-break: break-word;
+}
+
 .action {
-  margin-top: 9px;
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: var(--r-md);
   padding: 8px 9px;
-  background: #fff;
+  background: var(--panel);
 }
 .action.ok {
-  border-color: #c7ead4;
-  background: #f7fdf9;
+  border-color: var(--ok-line);
+  background: var(--ok-soft);
 }
 .action.fail {
-  border-color: #fecaca;
-  background: #fff7f7;
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
 }
 .action-top {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: var(--fs-sm);
 }
 .action-title {
   font-weight: 600;
 }
 .action-time {
   margin-left: auto;
-  font-size: 10px;
+  font-size: var(--fs-xs);
   color: var(--muted);
 }
 .action-detail {
   margin-top: 4px;
-  font-size: 11px;
+  font-size: var(--fs-xs);
   color: var(--text-2);
   line-height: 1.5;
 }
-.metrics {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 6px;
-  margin-top: 9px;
-}
-.metric {
-  background: var(--panel-soft);
-  border-radius: 8px;
-  padding: 6px 7px;
+.event-list {
+  margin-top: var(--sp-2);
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
-.metric span {
-  font-size: 9.5px;
-  color: var(--muted);
-}
-.metric b {
-  font-size: 11.5px;
-  font-weight: 600;
-}
-.alloc-line {
-  margin-top: 8px;
+.event-row {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 11px;
+  padding: 5px 6px;
+  border-radius: var(--r-sm);
+  font-size: var(--fs-xs);
   color: var(--text-2);
 }
-.clearance {
-  margin-top: 8px;
-  font-size: 10.5px;
+.event-row:hover {
+  background: var(--panel-sunken);
+}
+.event-action {
+  flex: 0 0 auto;
+  max-width: 88px;
+}
+.event-detail {
+  flex: 1;
+  min-width: 0;
   color: var(--muted);
 }
-.fleet-block {
-  padding-bottom: 8px;
+.event-time {
+  flex: 0 0 auto;
+  color: var(--muted);
 }
-.head-actions {
-  display: flex;
-  gap: 10px;
-}
-.link {
-  border: 0;
-  background: transparent;
-  color: var(--brand);
-  font-size: 11px;
-  cursor: pointer;
-  padding: 0;
+
+/* 机队 */
+.fleet-head {
+  padding: var(--sp-3) 14px var(--sp-2);
+  margin: 0;
 }
 .fleet-list {
-  max-height: 148px;
-  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  padding: 0 10px var(--sp-3);
 }
 .fleet-item {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   width: 100%;
-  border: 0;
+  border: 1px solid transparent;
   background: transparent;
-  border-radius: 8px;
-  padding: 5px 6px;
+  border-radius: var(--r-md);
+  padding: 7px 8px;
   cursor: pointer;
   text-align: left;
+  transition: background var(--dur) var(--ease);
 }
 .fleet-item:hover {
-  background: var(--panel-soft);
+  background: var(--panel-sunken);
 }
 .fleet-item.active {
   background: var(--brand-soft);
+  border-color: var(--brand-line);
 }
 .fleet-id {
   flex: 1;
-  font-size: 11.5px;
   min-width: 0;
+  font-size: var(--fs-sm);
 }
-.battery {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  width: 70px;
-}
-.battery i {
-  flex: 1;
-  height: 4px;
-  border-radius: 2px;
-  background: #e8edf5;
-  overflow: hidden;
-}
-.battery em {
-  display: block;
-  height: 100%;
-  background: var(--ok);
-  border-radius: 2px;
-}
-.battery .mono {
-  font-size: 9.5px;
+.capacity {
+  flex: 0 0 auto;
+  font-size: var(--fs-xs);
   color: var(--muted);
 }
 .edit {
   color: var(--muted);
   display: grid;
   place-items: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 5px;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  border-radius: var(--r-sm);
 }
 .edit:hover {
   background: rgba(15, 23, 42, 0.07);
   color: var(--text);
 }
-.empty {
-  font-size: 11px;
-  color: var(--muted);
-  padding: 6px;
-}
-.chat {
-  flex: 1;
-  min-height: 0;
+.fleet-skeleton {
   display: flex;
   flex-direction: column;
-  background: #fcfdff;
+  gap: 8px;
+  padding: 0 14px var(--sp-3);
 }
-.chat-head {
-  padding: 10px 14px 8px;
-  margin: 0;
-  border-bottom: 1px solid var(--line);
+.row-skeleton {
+  height: 32px;
 }
-.chat-model {
-  font-size: 9.5px;
-  font-weight: 400;
-  color: var(--muted);
-  max-width: 200px;
+
+/* 对话 */
+.chat {
+  background: var(--panel);
 }
 .messages {
   flex: 1;
-  overflow-y: auto;
-  padding: 12px 14px;
+  padding: var(--sp-3) 14px;
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 .welcome {
   border: 1px dashed var(--line-strong);
-  border-radius: 10px;
-  padding: 12px;
+  border-radius: var(--r-lg);
+  padding: var(--sp-3);
   display: flex;
   flex-direction: column;
   gap: 7px;
-  background: #fff;
+  background: var(--panel);
 }
 .welcome-title {
-  font-size: 12px;
+  font-size: var(--fs-sm);
   font-weight: 600;
 }
 .welcome-sub {
-  font-size: 11px;
+  font-size: var(--fs-xs);
   color: var(--muted);
   line-height: 1.5;
 }
 .example {
   text-align: left;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--r-md);
   background: var(--panel-soft);
-  padding: 6px 8px;
-  font-size: 11px;
+  padding: 7px 9px;
+  font-size: var(--fs-xs);
   color: var(--text-2);
   cursor: pointer;
+  transition:
+    border-color var(--dur) var(--ease),
+    color var(--dur) var(--ease);
 }
 .example:hover {
-  border-color: rgba(37, 99, 235, 0.35);
+  border-color: var(--brand-line);
   color: var(--brand);
 }
 .msg {
@@ -539,8 +645,8 @@ function sendExample(text: string) {
 .bubble {
   max-width: 94%;
   padding: 8px 10px;
-  border-radius: 10px;
-  font-size: 12px;
+  border-radius: var(--r-lg);
+  font-size: var(--fs-sm);
   line-height: 1.55;
   white-space: pre-wrap;
   word-break: break-word;
@@ -551,30 +657,30 @@ function sendExample(text: string) {
   border-bottom-right-radius: 3px;
 }
 .assistant .bubble {
-  background: #fff;
+  background: var(--panel);
   border: 1px solid var(--line);
   border-bottom-left-radius: 3px;
 }
 .assistant.error .bubble {
-  border-color: #fecaca;
-  background: #fff7f7;
-  color: #991b1b;
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-text);
 }
 .assistant.info .bubble {
-  background: #f8fafc;
+  background: var(--panel-soft);
 }
 .bubble-meta {
   display: flex;
-  gap: 8px;
+  gap: var(--sp-2);
   margin-top: 5px;
   padding-top: 5px;
   border-top: 1px solid rgba(15, 23, 42, 0.06);
-  font-size: 10px;
+  font-size: var(--fs-xs);
   color: var(--muted);
 }
 .msg-time {
-  font-size: 9px;
-  color: #aab3c0;
+  font-size: var(--fs-xs);
+  color: var(--muted-soft);
 }
 .typing {
   display: flex;
@@ -586,7 +692,7 @@ function sendExample(text: string) {
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background: #94a3b8;
+  background: var(--muted-soft);
   animation: blink 1.2s infinite;
 }
 .typing span:nth-child(2) {
@@ -607,23 +713,14 @@ function sendExample(text: string) {
 }
 .composer {
   border-top: 1px solid var(--line);
-  padding: 9px 12px 10px;
-  background: #fff;
+  padding: 10px 12px 12px;
+  background: var(--panel);
 }
 .composer-input {
-  width: 100%;
-  resize: none;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  padding: 7px 9px;
-  font-size: 12px;
-  line-height: 1.5;
-  outline: none;
   background: var(--panel-soft);
 }
 .composer-input:focus {
-  border-color: rgba(37, 99, 235, 0.5);
-  background: #fff;
+  background: var(--panel);
 }
 .composer-foot {
   display: flex;
@@ -631,12 +728,7 @@ function sendExample(text: string) {
   justify-content: space-between;
   margin-top: 7px;
 }
-.hint {
-  font-size: 9.5px;
-  color: var(--muted);
-}
 .send {
-  height: 27px;
   padding: 0 14px;
 }
 </style>

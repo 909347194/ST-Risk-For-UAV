@@ -175,122 +175,73 @@ function setAlt(row: ClarifyRow, event: Event) {
 </script>
 
 <style scoped>
+/* 靠左停靠：任务点都画在地图上，弹框居中会把它们全挡掉。
+   左边距跟着侧栏宽度走，折叠成图标条时自动贴过来。 */
 .overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 45;
-  background: rgba(15, 23, 42, 0.14);
-  /* 靠左停靠：任务点都画在地图上，弹框居中会把它们全挡掉 */
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  padding: 24px 24px 24px 292px;
+  padding: 24px 24px 24px calc(var(--sidebar-w) + 24px);
+  background: rgba(15, 23, 42, 0.14);
   backdrop-filter: blur(1px);
 }
 .dialog {
   width: 520px;
   max-width: calc(100vw - 340px);
-  max-height: calc(100vh - 80px);
-  display: flex;
-  flex-direction: column;
-  background: #fff;
-  border-radius: 14px;
-  box-shadow: var(--shadow-md);
-  overflow: hidden;
-}
-.dialog-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  padding: 14px 16px 10px;
-  border-bottom: 1px solid var(--line);
-}
-.dialog-title {
-  font-size: 13.5px;
-  font-weight: 600;
-}
-.dialog-sub {
-  font-size: 10.5px;
-  color: var(--muted);
-  margin-top: 3px;
-}
-.icon-btn {
-  border: 0;
-  background: transparent;
-  font-size: 18px;
-  line-height: 1;
-  color: var(--muted);
-  cursor: pointer;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-  flex: 0 0 auto;
-}
-.icon-btn:hover {
-  background: var(--panel-soft);
-  color: var(--text);
-}
-.dialog-body {
-  padding: 12px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  overflow-y: auto;
 }
 .bulk {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--sp-2);
   padding: 8px 10px;
-  border-radius: 10px;
+  border-radius: var(--r-lg);
   background: var(--panel-soft);
   border: 1px solid var(--line);
   flex-wrap: wrap;
 }
 .bulk-label {
-  font-size: 11px;
+  font-size: var(--fs-xs);
   color: var(--text-2);
 }
 .bulk-input {
   width: 86px;
-  height: 28px;
 }
 .unit {
-  font-size: 11px;
+  font-size: var(--fs-xs);
   color: var(--muted);
   margin-left: -4px;
 }
 .bulk-hint {
-  font-size: 10px;
+  font-size: var(--fs-xs);
   color: var(--muted);
   margin-left: auto;
 }
 .rows {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--sp-2);
 }
 .row-card {
   border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 9px 10px;
+  border-radius: var(--r-lg);
+  padding: 10px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  background: #fff;
+  gap: var(--sp-2);
+  background: var(--panel);
 }
 .row-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--sp-2);
 }
 .no {
-  width: 20px;
-  height: 20px;
-  border-radius: 6px;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--r-sm);
   background: var(--brand-soft);
   color: var(--brand);
-  font-size: 11px;
+  font-size: var(--fs-xs);
   display: grid;
   place-items: center;
   flex: 0 0 auto;
@@ -298,19 +249,15 @@ function setAlt(row: ClarifyRow, event: Event) {
 .name {
   flex: 1;
   min-width: 0;
-  height: 28px;
 }
 .row-grid {
   display: grid;
   grid-template-columns: 1fr 1fr 84px 88px;
-  gap: 8px;
+  gap: var(--sp-2);
   align-items: end;
 }
 .row-grid .input {
   height: 28px;
-}
-.row-grid .field > label {
-  font-size: 10px;
 }
 .auto-tag {
   margin-left: 4px;
@@ -318,7 +265,7 @@ function setAlt(row: ClarifyRow, event: Event) {
   border-radius: 4px;
   background: var(--brand-soft);
   color: var(--brand);
-  font-size: 9px;
+  font-size: var(--fs-xs);
 }
 .input.auto {
   color: var(--muted);
@@ -326,55 +273,32 @@ function setAlt(row: ClarifyRow, event: Event) {
 .pick {
   height: 28px;
   padding: 0 8px;
-  font-size: 11px;
+  font-size: var(--fs-xs);
 }
 .pick.on {
-  border-color: rgba(37, 99, 235, 0.45);
+  border-color: var(--brand-line);
   color: var(--brand);
   background: var(--brand-soft);
 }
-.hint {
-  font-size: 10.5px;
-  color: var(--muted);
-  line-height: 1.5;
-}
 .hint.danger-text {
-  color: #b45309;
+  color: var(--warn-text);
 }
 .add {
   align-self: flex-start;
   border: 1px dashed var(--line-strong);
   background: transparent;
   color: var(--text-2);
-  border-radius: 8px;
-  padding: 5px 10px;
-  font-size: 11px;
+  border-radius: var(--r-md);
+  padding: 6px 10px;
+  font-size: var(--fs-xs);
   cursor: pointer;
 }
 .add:hover {
-  border-color: rgba(37, 99, 235, 0.45);
+  border-color: var(--brand-line);
   color: var(--brand);
 }
-.error {
-  font-size: 11px;
-  color: var(--danger);
-  background: #fef2f2;
-  border: 1px solid #fecaca;
-  border-radius: 8px;
-  padding: 6px 8px;
-}
-.dialog-foot {
-  padding: 10px 16px 14px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  border-top: 1px solid var(--line);
-}
 .foot-hint {
-  font-size: 10.5px;
+  font-size: var(--fs-xs);
   color: var(--muted);
-}
-.spacer {
-  flex: 1;
 }
 </style>

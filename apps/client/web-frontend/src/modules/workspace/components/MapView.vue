@@ -8,10 +8,28 @@
         <button :class="{ active: mode === '2d' }" @click="setMode('2d')">二维</button>
       </div>
       <div class="chips">
-        <button :class="{ on: showBuildings }" @click="toggleBuildings">空域</button>
-        <button :class="{ on: showRoute }" @click="toggleRoute">航线</button>
-        <button :class="{ on: showFleet }" @click="toggleFleet">机队</button>
+        <button class="chip" :class="{ on: showBuildings }" @click="toggleBuildings">空域</button>
+        <button class="chip" :class="{ on: showRoute }" @click="toggleRoute">航线</button>
+        <button class="chip" :class="{ on: showFleet }" @click="toggleFleet">机队</button>
       </div>
+    </div>
+
+    <div class="map-zoom">
+      <button class="icon-btn" title="放大" aria-label="放大" @click="zoom(1)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M12 5v14M5 12h14" stroke-linecap="round" />
+        </svg>
+      </button>
+      <button class="icon-btn" title="缩小" aria-label="缩小" @click="zoom(-1)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M5 12h14" stroke-linecap="round" />
+        </svg>
+      </button>
+      <button class="icon-btn" title="回到初始视角" aria-label="回到初始视角" @click="resetView">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M4 11.5 12 4l8 7.5M6.5 10v9.5h11V10" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </button>
     </div>
 
     <div v-if="mission.picking" class="pick-hint">
@@ -19,19 +37,30 @@
       <button @click="cancelPick">取消</button>
     </div>
 
-    <div class="map-status">
-      <span v-if="hoverCoord" class="mono">{{ hoverCoord }}</span>
-      <span v-if="mission.mapNotice">{{ mission.mapNotice }}</span>
-      <span v-if="buildingState">{{ buildingState }}</span>
-    </div>
+    <div class="map-bottom">
+      <div class="map-status">
+        <span v-if="hoverCoord" class="mono">{{ hoverCoord }}</span>
+        <span v-if="mission.mapNotice">{{ mission.mapNotice }}</span>
+        <span v-if="buildingState">{{ buildingState }}</span>
+      </div>
 
-    <div class="map-legend">
-      <span><i class="dot start"></i>起点</span>
-      <span><i class="dot goal"></i>终点</span>
-      <span v-if="mission.clarify.open"><i class="dot clarify"></i>待确认任务点</span>
-      <span><i class="dot return"></i>返航</span>
-      <span><i class="dot uav"></i>无人机</span>
-      <span class="credit">© OpenStreetMap</span>
+      <div class="map-legend" :class="{ collapsed: legendCollapsed }">
+        <button
+          class="legend-toggle"
+          :title="legendCollapsed ? '展开图例' : '收起图例'"
+          @click="legendCollapsed = !legendCollapsed"
+        >
+          {{ legendCollapsed ? '图例' : '收起' }}
+        </button>
+        <template v-if="!legendCollapsed">
+          <span><i class="dot start"></i>起点</span>
+          <span><i class="dot goal"></i>终点</span>
+          <span v-if="mission.clarify.open"><i class="dot clarify"></i>待确认任务点</span>
+          <span><i class="dot return"></i>返航</span>
+          <span><i class="dot uav"></i>无人机</span>
+          <span class="credit">© OpenStreetMap</span>
+        </template>
+      </div>
     </div>
   </div>
 </template>
@@ -43,7 +72,7 @@ import 'cesium/Build/Cesium/Widgets/widgets.css';
 import { useFleetStore } from '../stores/fleet';
 import { useMissionStore, type MissionRoute } from '../stores/mission';
 import { localToLonLat } from '../lib/geo';
-import { STATUS_TEXT } from '../lib/format';
+import { statusMeta } from '../lib/format';
 
 const host = ref<HTMLDivElement | null>(null);
 const fleet = useFleetStore();
@@ -55,6 +84,7 @@ const showRoute = ref(true);
 const showFleet = ref(true);
 const hoverCoord = ref('');
 const buildingState = ref('');
+const legendCollapsed = ref(false);
 
 let viewer: Cesium.Viewer | null = null;
 let buildingPrimitive: Cesium.Primitive | null = null;
@@ -136,6 +166,31 @@ function toggleFleet() {
   if (fleetSource) fleetSource.show = showFleet.value;
 }
 
+/** 按当前视高缩放：三维看相机高度，二维看矩形范围 */
+function zoom(direction: 1 | -1) {
+  if (!viewer) return;
+  const camera = viewer.camera;
+  const height = camera.positionCartographic?.height ?? 2000;
+  if (direction > 0) camera.zoomIn(Math.max(60, height * 0.35));
+  else camera.zoomOut(Math.max(60, height * 0.5));
+}
+
+/** 回到初始视角（不锁相机 transform，和 setMode 的 lookAt 区分开） */
+function resetView() {
+  if (!viewer) return;
+  if (mode.value === '2d') {
+    viewer.camera.flyTo({
+      destination: Cesium.Rectangle.fromDegrees(91.04, 29.605, 91.175, 29.71),
+      duration: 0.8,
+    });
+    return;
+  }
+  viewer.camera.flyToBoundingSphere(new Cesium.BoundingSphere(cartesian(91.126, 29.655, 0), 600), {
+    offset: new Cesium.HeadingPitchRange(0, Cesium.Math.toRadians(-42), 4200),
+    duration: 0.8,
+  });
+}
+
 function droneIcon(color: string): string {
   const canvas = document.createElement('canvas');
   canvas.width = 64;
@@ -163,17 +218,8 @@ function droneIcon(color: string): string {
   return canvas.toDataURL('image/png');
 }
 
-const UAV_COLORS: Record<string, string> = {
-  idle: '#2563eb',
-  assigned: '#f59e0b',
-  in_flight: '#16a34a',
-  returning: '#8b5cf6',
-  maintenance: '#ef4444',
-  offline: '#94a3b8',
-};
-
 function uavIcon(status: string): string {
-  return droneIcon(UAV_COLORS[status] ?? '#2563eb');
+  return droneIcon(statusMeta(status).color);
 }
 
 function cartesian(lon: number, lat: number, z: number) {
@@ -222,10 +268,10 @@ function setupViewer() {
 
   const base = viewer.imageryLayers.get(0);
   if (base) {
-    // 轻去饱和：保留路网与地名，同时让建筑体块和航线更突出
-    base.saturation = 0.45;
-    base.brightness = 0.96;
-    base.contrast = 1.08;
+    // 底图压得更灰：路网地名还能认，但不再和建筑体块、航线抢注意力
+    base.saturation = 0.28;
+    base.brightness = 0.99;
+    base.contrast = 1.06;
   }
   (window as unknown as { __stViewer?: Cesium.Viewer }).__stViewer = viewer;
 
@@ -339,9 +385,9 @@ async function loadBuildings() {
     const instances: Cesium.GeometryInstance[] = [];
     for (const feature of data.features) {
       const height = Math.max(2.5, Number(feature.properties?.Height ?? 6));
-      // 蓝灰体块：灰调底图上有清晰层次，越高的楼略深
-      const light = 0.76 - Math.min(0.2, height / 320);
-      const color = Cesium.Color.fromHsl(0.58, 0.24, light, 1);
+      // 蓝灰体块：底图已经压灰，体块要比底图更深一档才立得住，越高的楼略深
+      const light = 0.66 - Math.min(0.2, height / 300);
+      const color = Cesium.Color.fromHsl(0.58, 0.3, light, 1);
       const attr = Cesium.ColorGeometryInstanceAttribute.fromColor(color);
       const polygons =
         feature.geometry.type === 'MultiPolygon'
@@ -589,19 +635,22 @@ function drawFleet() {
       ? localToLonLat(uav.position.x, uav.position.y, fleet.frame)
       : null;
     if (!pos) continue;
+    const meta = statusMeta(uav.status);
+    const selected = uav.id === fleet.selectedUavId;
     source.entities.add({
       position: cartesian(pos.lon, pos.lat, Math.max(uav.position.z ?? 0, 2)),
       billboard: {
         image: uavIcon(uav.status),
-        width: 26,
-        height: 26,
+        width: selected ? 30 : 24,
+        height: selected ? 30 : 24,
         verticalOrigin: Cesium.VerticalOrigin.CENTER,
         disableDepthTestDistance: Number.POSITIVE_INFINITY,
         distanceDisplayCondition: new Cesium.DistanceDisplayCondition(0, 9000),
       },
       label: {
-        text: `${uav.id} · ${STATUS_TEXT[uav.status] ?? uav.status}`,
-        font: '500 11px system-ui, sans-serif',
+        // 密集区标签互相压住：只有拉近到 3500 m 内、或被选中的那架才带文字
+        text: selected ? `${uav.id} · ${meta.text}` : uav.id,
+        font: selected ? '600 12px system-ui, sans-serif' : '500 11px system-ui, sans-serif',
         show: mode.value === '3d',
         fillColor: Cesium.Color.fromCssColorString('#0f172a'),
         outlineColor: Cesium.Color.WHITE,
@@ -609,7 +658,9 @@ function drawFleet() {
         style: Cesium.LabelStyle.FILL_AND_OUTLINE,
         pixelOffset: new Cesium.Cartesian2(0, 26),
         disableDepthTestDistance: Number.POSITIVE_INFINITY,
-        distanceDisplayCondition: new Cesium.DistanceDisplayCondition(0, 9000),
+        distanceDisplayCondition: selected
+          ? new Cesium.DistanceDisplayCondition(0, 9000)
+          : new Cesium.DistanceDisplayCondition(0, 3500),
       },
     });
   }
@@ -795,58 +846,72 @@ defineExpose({ setMode });
   position: absolute;
   inset: 0;
 }
+
+/* 左上：视图模式 + 图层开关 */
 .map-toolbar {
   position: absolute;
-  top: 14px;
-  left: 14px;
+  top: 12px;
+  left: 12px;
+  z-index: 5;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  z-index: 5;
+  align-items: flex-start;
+  gap: var(--sp-2);
 }
-.seg {
-  display: inline-flex;
-  padding: 3px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.92);
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.1);
+.map-toolbar .seg,
+.map-toolbar .chip,
+.map-zoom,
+.map-status,
+.map-legend {
+  background: rgba(255, 255, 255, 0.94);
   backdrop-filter: blur(6px);
+  box-shadow: var(--shadow-md);
 }
-.seg button {
-  border: 0;
-  background: transparent;
-  padding: 6px 14px;
-  border-radius: 8px;
-  font-size: 12px;
-  color: #475569;
-  cursor: pointer;
+
+/* 底部信息条：状态在左、图例在右，地图被抽屉挤窄时自动换行而不是互相压住 */
+.map-bottom {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  z-index: 5;
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap-reverse;
+  gap: var(--sp-2);
+  pointer-events: none;
 }
-.seg button.active {
-  background: #1f2937;
-  color: #fff;
+.map-bottom > * {
+  pointer-events: auto;
 }
 .chips {
   display: flex;
   gap: 6px;
 }
-.chips button {
+.map-toolbar .chip {
+  border-color: rgba(15, 23, 42, 0.08);
+}
+
+/* 右上：缩放 / 复位 */
+.map-zoom {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  padding: 3px;
+  border-radius: var(--r-lg);
   border: 1px solid rgba(15, 23, 42, 0.08);
-  background: rgba(255, 255, 255, 0.9);
-  color: #475569;
-  padding: 4px 10px;
-  border-radius: 999px;
-  font-size: 11px;
-  cursor: pointer;
-  backdrop-filter: blur(6px);
 }
-.chips button.on {
-  border-color: rgba(37, 99, 235, 0.4);
-  color: #1d4ed8;
-  background: rgba(219, 234, 254, 0.92);
+.map-zoom .icon-btn {
+  width: 28px;
+  height: 28px;
 }
+
 .pick-hint {
   position: absolute;
-  top: 14px;
+  top: 12px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 6;
@@ -854,47 +919,56 @@ defineExpose({ setMode });
   gap: 10px;
   align-items: center;
   padding: 7px 12px;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: rgba(31, 41, 55, 0.92);
   color: #fff;
-  font-size: 12px;
-  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.2);
+  font-size: var(--fs-sm);
+  box-shadow: var(--shadow-md);
 }
 .pick-hint button {
   border: 0;
   background: rgba(255, 255, 255, 0.16);
   color: #fff;
-  border-radius: 999px;
-  padding: 2px 8px;
-  font-size: 11px;
+  border-radius: var(--r-full);
+  padding: 3px 9px;
+  font-size: var(--fs-xs);
   cursor: pointer;
 }
+
 .map-status {
-  position: absolute;
-  left: 14px;
-  bottom: 44px;
-  z-index: 5;
   display: flex;
-  gap: 12px;
-  font-size: 11px;
-  color: #475569;
-  background: rgba(255, 255, 255, 0.85);
-  padding: 4px 10px;
-  border-radius: 8px;
-  backdrop-filter: blur(6px);
+  gap: var(--sp-3);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  padding: 5px 10px;
+  border-radius: var(--r-md);
+  min-width: 0;
 }
+
 .map-legend {
-  position: absolute;
-  right: 14px;
-  bottom: 44px;
-  z-index: 5;
   display: flex;
-  gap: 12px;
-  font-size: 11px;
-  color: #475569;
-  background: rgba(255, 255, 255, 0.85);
-  padding: 4px 10px;
-  border-radius: 8px;
+  align-items: center;
+  gap: var(--sp-3);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  padding: 5px 10px;
+  border-radius: var(--r-md);
+  margin-left: auto;
+}
+.map-legend.collapsed {
+  padding: 3px 4px;
+}
+.legend-toggle {
+  border: 0;
+  background: transparent;
+  color: var(--brand);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: var(--r-sm);
+}
+.legend-toggle:hover {
+  background: var(--brand-soft);
 }
 .map-legend .dot {
   display: inline-block;
@@ -919,9 +993,9 @@ defineExpose({ setMode });
   background: #7c3aed;
 }
 .credit {
-  color: #94a3b8;
+  color: var(--muted);
 }
 .mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
 }
 </style>
