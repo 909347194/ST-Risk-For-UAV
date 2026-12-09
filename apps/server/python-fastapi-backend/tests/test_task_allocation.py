@@ -436,7 +436,9 @@ def test_cw_rebalance_range():
     # 两任务都最近 uav-0（30<70、45<55）；uav-0 航程 40：
     # 合并 [0,1] 总航程 45 > 40 被拒；修复把 t1（单点 45 > 40 也超）移交给
     # 代价增量最小的 uav-1（55）而非 uav-2（≈110）
-    solver = ClarkeWrightSolver(uavs, tasks, uav_max_ranges=[40.0, 1000.0, 1000.0])
+    # 开环口径对照：闭环后往返翻倍，uav-0（航程 40）连单点 30 m 都回不来，
+    # 两个任务都会移交。闭环行为见 test_cw_close_loop.py
+    solver = ClarkeWrightSolver(uavs, tasks, uav_max_ranges=[40.0, 1000.0, 1000.0], close_loop=False)
     routes = solver.solve()
     flat0 = [t for route in routes[0] for t in route]
     flat1 = [t for route in routes[1] for t in route]
@@ -508,7 +510,8 @@ def test_cw_with_stations_merges_and_charges():
     t0 = Task(id="task-0", position=Position(x=400, y=0, z=0), payload_weight=1.0, priority="low")
     t1 = Task(id="task-1", position=Position(x=1000, y=0, z=0), payload_weight=1.0, priority="low")
     allocations, unassigned, plans = clarke_wright_allocate(
-        [uav], [t0, t1], stations=[_cw_station(450, 0)], sigma=10.0
+        [uav], [t0, t1], stations=[_cw_station(450, 0)], sigma=10.0,
+        close_loop=False,   # 开环口径对照：B=100 跑不完 T1(400)→T2(1000)→回程 2000 m
     )
     assert unassigned == []
     assert len(allocations) == 2
@@ -693,7 +696,7 @@ def test_service_params_sigma_flows_through():
     task = _de_task(1000, 0, "task-0")
     allocations, unassigned, plans = allocate_with_plans(
         [uav], [task], algorithm="cw",
-        params={"sigma": 20.0},
+        params={"sigma": 20.0, "close_loop": False},   # 开环对照：B=115 跑不完往返 2000 m
         stations=[ChargingStation(id="S", position=Position(x=500, y=0, z=0), power=700.0)],
     )
     assert unassigned == [] and len(allocations) == 1

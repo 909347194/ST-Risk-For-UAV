@@ -11,13 +11,21 @@ def route_segment_costs(
     n_task: int,
     uav_idx: int,
     route: list[int],
+    close_loop: bool = False,
 ) -> list[float]:
-    """路线逐段代价，首段从该 UAV 位置出发"""
+    """路线逐段代价，首段从该 UAV 位置出发
+
+    ``close_loop=True`` 时在末尾追加"最后一个任务 → 该 UAV 位置"的返程段。
+    返程段不改变前 len(route) 段的数值，所以按任务逐条输出 estimated_cost 时
+    仍可用 close_loop=False，不会把返程摊到某个任务上。
+    """
     current = uav_idx
     seg: list[float] = []
     for tid in route:
         seg.append(float(cost_matrix[current, n_uav + tid]))
         current = n_uav + tid
+    if close_loop and route:
+        seg.append(float(cost_matrix[current, uav_idx]))
     return seg
 
 
