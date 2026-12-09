@@ -180,6 +180,43 @@ export function pickFleetByCoverage(
   return picked;
 }
 
+/** 载荷余量：与 Python `capability_mask` 的 payload_margin_ratio 保持一致 */
+const PAYLOAD_MARGIN = 0.1;
+/** 档位边界：可用载荷 / 任务载荷。改这里必须同步 `_common.py` 的 PAYLOAD_TIER_* */
+const PAYLOAD_TIER_1 = 1.3;
+const PAYLOAD_TIER_2 = 2.5;
+
+/**
+ * 同基站（所有机坐标重合）时的选机：载荷档位 + 历史架次。
+ *
+ * 为什么不能再用 `pickFleetByCoverage`：它的判据是「覆盖增益」，同坐标下
+ * 每架机的增益恒为 0，会退化成按电量/id 挑，永远派 01、02。
+ *
+ * 口径与 Python `selection_penalty` 同源：按「可用载荷 / 任务总载荷」分三档
+ * 优先刚好够用，再按历史架次轮转。**规则重复是有意的**——Node 只决定
+ * 「候选集」，最终指派仍由分配器做；两处边界必须同步改。
+ */
+export function pickFleetByCapability(
+  uavs: UavRow[],
+  tasks: Array<{ payload_weight?: number | null }>,
+  size: number,
+): UavRow[] {
+  const limit = Math.max(1, Math.min(size, uavs.length));
+  const totalPayload = tasks.reduce((sum, t) => sum + (t.payload_weight ?? 0), 0);
+  const maxSortie = Math.max(1, ...uavs.map((u) => u.sortie_count ?? 0));
+
+  const score = (uav: UavRow): number => {
+    const usable = uav.max_payload * (1 - PAYLOAD_MARGIN);
+    const ratio = usable / Math.max(totalPayload, 1e-6);
+    const tier = ratio <= PAYLOAD_TIER_1 ? 0 : ratio <= PAYLOAD_TIER_2 ? 1 : 2;
+    return 0.7 * (tier / 2) + 0.3 * ((uav.sortie_count ?? 0) / maxSortie);
+  };
+
+  return [...uavs]
+    .sort((a, b) => score(a) - score(b) || a.id.localeCompare(b.id))
+    .slice(0, limit);
+}
+
 /**
  * 矩形最小代价指派（行数 ≤ 列数）：返回每行选中的列号。
  * 用来把「第几架」整体分给无人机 —— 逐架贪心会让第一架先抢走第二架更近的机。
