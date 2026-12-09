@@ -167,74 +167,7 @@ async function remove() {
 </script>
 
 <style scoped>
-.overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 40;
-  background: rgba(15, 23, 42, 0.28);
-  display: grid;
-  place-items: center;
-  backdrop-filter: blur(2px);
-}
 .dialog {
   width: 380px;
-  background: #fff;
-  border-radius: 14px;
-  box-shadow: var(--shadow-md);
-  overflow: hidden;
-}
-.dialog-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  padding: 14px 16px 10px;
-  border-bottom: 1px solid var(--line);
-}
-.dialog-title {
-  font-size: 13.5px;
-  font-weight: 600;
-}
-.dialog-sub {
-  font-size: 10.5px;
-  color: var(--muted);
-  margin-top: 3px;
-}
-.icon-btn {
-  border: 0;
-  background: transparent;
-  font-size: 18px;
-  line-height: 1;
-  color: var(--muted);
-  cursor: pointer;
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-}
-.icon-btn:hover {
-  background: var(--panel-soft);
-  color: var(--text);
-}
-.dialog-body {
-  padding: 12px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.dialog-foot {
-  padding: 10px 16px 14px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.spacer {
-  flex: 1;
-}
-.error {
-  font-size: 11px;
-  color: var(--danger);
-  background: #fef2f2;
-  border: 1px solid #fecaca;
-  border-radius: 8px;
-  padding: 6px 8px;
 }
 </style>

@@ -82,11 +82,37 @@ export const useSessionStore = defineStore('workspace-session', () => {
     }, 250);
   }
 
+  // 非当前对话的写入必须串行：messages.json 是「读-改-写」，并发会互相覆盖
+  let remoteWrites: Promise<unknown> = Promise.resolve();
+  function queueRemote<T>(task: () => Promise<T>): Promise<T> {
+    const next = remoteWrites.then(task, task);
+    remoteWrites = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  /**
+   * 往**非当前**对话追加一条消息：读-改-写 messages.json，不动当前界面。
+   * 异步规划在用户切走对话后才返回时走这条路，结果落回原对话而不是串到新对话里。
+   */
+  async function appendRemoteMessage(spaceId: string, msg: ChatMessage) {
+    await queueRemote(async () => {
+      const data = await spaceApi.load(spaceId).catch(() => null);
+      const list = Array.isArray(data?.messages) ? data!.messages : [];
+      list.push(msg);
+      await spaceApi.save(spaceId, 'messages.json', list).catch(() => undefined);
+    });
+  }
+
   function pushMessage(
     role: ChatMessage['role'],
     text: string,
     kind: ChatMessage['kind'] = 'text',
     meta?: Record<string, unknown>,
+    /** 目标对话；省略 = 当前对话。传了别的 id 时只落盘，不推当前界面 */
+    spaceId?: string | null,
   ): ChatMessage {
     const msg: ChatMessage = {
       id: uid(),
@@ -96,8 +122,14 @@ export const useSessionStore = defineStore('workspace-session', () => {
       ts: new Date().toISOString(),
       meta,
     };
-    messages.value.push(msg);
-    persistMessages();
+    const target = spaceId ?? current.value?.id ?? null;
+    if (!target) return msg;
+    if (target === current.value?.id) {
+      messages.value.push(msg);
+      persistMessages();
+    } else {
+      void appendRemoteMessage(target, msg);
+    }
     return msg;
   }
 
@@ -112,22 +144,27 @@ export const useSessionStore = defineStore('workspace-session', () => {
     await refresh();
   }
 
-  async function saveState(state: Record<string, unknown>) {
-    if (!current.value) return;
-    await spaceApi.save(current.value.id, 'state.json', state).catch(() => undefined);
+  async function saveState(state: Record<string, unknown>, spaceId?: string | null) {
+    const target = spaceId ?? current.value?.id ?? null;
+    if (!target) return;
+    await spaceApi.save(target, 'state.json', state).catch(() => undefined);
   }
 
-  async function log(event: Omit<SpaceEvent, 'ts' | 'space'>) {
-    if (!current.value) return;
-    const full: SpaceEvent = { ...event, space: current.value.id, ts: new Date().toISOString() };
-    events.value.push(full);
-    if (events.value.length > 200) events.value.shift();
-    await spaceApi.log(current.value.id, event).catch(() => undefined);
+  async function log(event: Omit<SpaceEvent, 'ts' | 'space'>, spaceId?: string | null) {
+    const target = spaceId ?? current.value?.id ?? null;
+    if (!target) return;
+    const full: SpaceEvent = { ...event, space: target, ts: new Date().toISOString() };
+    if (target === current.value?.id) {
+      events.value.push(full);
+      if (events.value.length > 200) events.value.shift();
+    }
+    await spaceApi.log(target, event).catch(() => undefined);
   }
 
-  async function saveRoute(name: string, payload: unknown) {
-    if (!current.value) return;
-    await spaceApi.save(current.value.id, `routes/${name}.json`, payload).catch(() => undefined);
+  async function saveRoute(name: string, payload: unknown, spaceId?: string | null) {
+    const target = spaceId ?? current.value?.id ?? null;
+    if (!target) return;
+    await spaceApi.save(target, `routes/${name}.json`, payload).catch(() => undefined);
   }
 
   return {

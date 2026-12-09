@@ -108,7 +108,11 @@ export class AirspaceService {
     }
     const row = await this.repo.clearance(modelId, lon, lat);
     if (!row) throw new NotFoundException(`空域模型不存在: ${modelId}`);
-    return { modelId, lon, lat, ...row };
+    // 自动高度：楼内 → 楼顶 + 10 m；空地 → 周边最高楼 + 10 m（至少 10 m）
+    const roof = Math.max(0, row.clearance_m ?? 0);
+    const nearby = Math.max(0, row.nearby_max_m ?? 0);
+    const autoAltM = roof > 0 ? roof + 10 : Math.max(10, Math.ceil(nearby) + 10);
+    return { modelId, lon, lat, ...row, auto_alt_m: autoAltM };
   }
 
   /** 从库里取障碍物 → 交 Python 规划 → 航点回经纬度 */
@@ -132,18 +136,31 @@ export class AirspaceService {
     // 终点判定：任务点（POI 质心）常落在建筑足迹内，终点高度必须过楼顶，否则
     // 规划器会以 start_or_goal_blocked 直接拒绝。这里按库里的**真实足迹**查一次，
     // 不受 flightAltitude 高度切片影响（低于巡航高度的楼也要算）；与 Python 侧同口径：
-    // 楼内 → max(调用方高度, 楼顶 + 10 m)；空地 → 保留调用方高度（没给则 Python 兜底 10 m）。
-    const goalRoof = Math.max(0, (await this.repo.clearance(
+    // 楼内 → max(调用方高度, 楼顶 + 10 m)；空地 → 周边最高楼 + 10 m（至少 10 m）。
+    const goalInfo = await this.repo.clearance(
       input.modelId, input.goal.lon, input.goal.lat,
-    ))?.clearance_m ?? 0);
-    const goalAlt = goalRoof > 0
-      ? Math.max(input.goal.alt || 0, goalRoof + 10)
-      : (input.goal.alt || 0);
+    );
+    const goalRoof = Math.max(0, goalInfo?.clearance_m ?? 0);
+    const nearby = Math.max(0, goalInfo?.nearby_max_m ?? 0);
+    // 空地也得看周边楼：老城街面 10 m 高度净空不足，库会直接报 start_or_goal_blocked
+    const autoOpenAlt = Math.max(10, Math.ceil(nearby) + 10);
+    const autoAlt = goalRoof > 0 ? goalRoof + 10 : autoOpenAlt;
+    const goalAlt = input.goal.alt > 0
+      ? Math.max(input.goal.alt, goalRoof > 0 ? goalRoof + 10 : 0)
+      : autoAlt;
+
+    // 高度切片按**航线实际会经过的最低高度**取，而不是巡航高度：
+    // 终点要下降到楼顶/地面时，低于巡航高度的楼同样是障碍，只按 flightAltitude
+    // 切会把它们全滤掉 —— 规划器看不见楼就直飞，最后那段就穿楼了。
+    // 预留 5 m 净空余量（与库的 vehicle.clearance_m 同量级），安全侧多带一点。
+    const startAlt = input.start.alt > 0 ? input.start.alt : (input.flightAltitude ?? 0);
+    const floors = [startAlt, goalAlt, input.flightAltitude ?? 0].filter((v) => v > 0);
+    const minHeight = floors.length > 0 ? Math.max(0, Math.min(...floors) - 5) : null;
 
     const circles = await this.repo.circles(
       input.modelId,
       { xMin: bounds.x_min, xMax: bounds.x_max, yMin: bounds.y_min, yMax: bounds.y_max },
-      input.flightAltitude ?? null,
+      minHeight,
       CIRCLE_LIMIT,
     );
     if (circles.length >= CIRCLE_LIMIT) {

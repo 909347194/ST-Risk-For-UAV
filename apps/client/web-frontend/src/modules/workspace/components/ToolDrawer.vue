@@ -1,5 +1,6 @@
 <template>
-  <div class="drawer" :class="{ open }">
+  <div v-if="floating && open" class="scrim" @click="$emit('close')"></div>
+  <div class="drawer" :class="{ open, floating }">
     <div class="drawer-head">
       <div class="tabs">
         <button
@@ -11,7 +12,9 @@
           {{ tab.label }}
         </button>
       </div>
-      <button class="close" @click="$emit('close')">×</button>
+      <button class="icon-btn sm" title="关闭工具面板" aria-label="关闭工具面板" @click="$emit('close')">
+        ×
+      </button>
     </div>
 
     <div class="drawer-body">
@@ -245,11 +248,11 @@
         <div class="pane-sub">活动机数、轨迹与告警。</div>
 
         <div class="monitor-head">
-          <div class="mini">
+          <div class="mini stack">
             <span class="mini-label">活动无人机</span>
             <span class="mini-value">{{ monitor.active ?? '—' }}</span>
           </div>
-          <div class="mini">
+          <div class="mini stack">
             <span class="mini-label">机队总数</span>
             <span class="mini-value">{{ fleet.uavs.length }}</span>
           </div>
@@ -297,7 +300,7 @@ import { useMissionStore } from '../stores/mission';
 import { useSessionStore } from '../stores/session';
 import { fmtDistance, fmtDuration, RISK_TEXT } from '../lib/format';
 
-const props = defineProps<{ open: boolean }>();
+const props = defineProps<{ open: boolean; floating: boolean }>();
 defineEmits<{ close: [] }>();
 
 const fleet = useFleetStore();
@@ -548,37 +551,54 @@ watch(
 </script>
 
 <style scoped>
-.hint {
-  display: block;
-  margin-top: 3px;
-  font-size: 9.5px;
-  color: var(--muted);
-}
+/* 推挤式：抽屉是地图旁边的兄弟节点，宽度 0 → drawer-w，地图自己让位。
+   窄屏（floating）才退回覆盖式，并带一层 scrim。 */
 .drawer {
-  position: fixed;
-  top: 54px;
-  right: 372px;
-  bottom: 0;
-  width: 420px;
-  background: #fff;
-  border-left: 1px solid var(--line);
-  box-shadow: -12px 0 30px rgba(15, 23, 42, 0.08);
-  transform: translateX(calc(100% + 384px));
-  transition: transform 0.24s ease;
-  z-index: 20;
+  flex: 0 0 0;
+  width: 0;
+  min-width: 0;
+  height: 100%;
+  background: var(--panel);
+  border-left: 0 solid var(--line);
+  overflow: hidden;
   display: flex;
   flex-direction: column;
+  transition:
+    flex-basis 0.22s var(--ease),
+    width 0.22s var(--ease);
 }
 .drawer.open {
+  flex-basis: var(--drawer-w);
+  width: var(--drawer-w);
+  border-left-width: 1px;
+}
+.drawer.floating {
+  position: fixed;
+  top: var(--topbar-h);
+  right: 0;
+  bottom: 0;
+  z-index: 35;
+  box-shadow: var(--shadow-lg);
+  transform: translateX(100%);
+  transition: transform 0.22s var(--ease);
+}
+.drawer.floating.open {
   transform: translateX(0);
 }
+.scrim {
+  position: fixed;
+  inset: var(--topbar-h) 0 0 0;
+  z-index: 34;
+  background: rgba(15, 23, 42, 0.18);
+}
+
 .drawer-head {
   height: 44px;
   flex: 0 0 44px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 12px;
+  padding: 0 10px 0 12px;
   border-bottom: 1px solid var(--line);
 }
 .tabs {
@@ -588,32 +608,22 @@ watch(
 .tabs button {
   border: 0;
   background: transparent;
-  font-size: 12px;
+  font-size: var(--fs-sm);
   color: var(--text-2);
   padding: 5px 10px;
-  border-radius: 7px;
+  border-radius: var(--r-md);
   cursor: pointer;
+  transition:
+    background var(--dur) var(--ease),
+    color var(--dur) var(--ease);
 }
 .tabs button:hover {
-  background: var(--panel-soft);
+  background: var(--panel-sunken);
 }
 .tabs button.active {
   background: var(--brand-soft);
   color: var(--brand);
   font-weight: 600;
-}
-.close {
-  border: 0;
-  background: transparent;
-  font-size: 19px;
-  color: var(--muted);
-  cursor: pointer;
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
-}
-.close:hover {
-  background: var(--panel-soft);
 }
 .drawer-body {
   flex: 1;
@@ -624,68 +634,73 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: calc(var(--drawer-w) - 28px);
 }
 .pane-title {
-  font-size: 13px;
+  font-size: var(--fs-md);
   font-weight: 600;
 }
 .pane-sub {
-  font-size: 10.5px;
+  font-size: var(--fs-xs);
   color: var(--muted);
   margin-top: -6px;
   line-height: 1.5;
 }
 .point-block {
   border: 1px solid var(--line);
-  border-radius: 9px;
-  padding: 8px;
+  border-radius: var(--r-lg);
+  padding: var(--sp-2);
   display: flex;
   flex-direction: column;
   gap: 6px;
+  background: var(--panel-soft);
 }
 .point-head {
   display: flex;
   align-items: center;
-  gap: 5px;
-  font-size: 11px;
+  gap: 6px;
+  font-size: var(--fs-xs);
   color: var(--text-2);
 }
 .point-head .dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
 }
 .dot.start {
-  background: #16a34a;
+  background: var(--ok);
 }
 .dot.goal {
-  background: #ef4444;
+  background: var(--danger);
 }
 .mini-btn {
   margin-left: auto;
   border: 1px solid var(--line);
-  background: #fff;
-  border-radius: 6px;
-  font-size: 10.5px;
-  padding: 2px 7px;
+  background: var(--panel);
+  border-radius: var(--r-sm);
+  font-size: var(--fs-xs);
+  padding: 3px 8px;
   color: var(--text-2);
   cursor: pointer;
+  transition:
+    border-color var(--dur) var(--ease),
+    background var(--dur) var(--ease);
 }
 .mini-btn:hover {
   border-color: var(--line-strong);
   background: var(--panel-soft);
 }
 .mini-btn.danger {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .wide {
   width: 100%;
-  height: 32px;
+  height: 34px;
   margin-top: 2px;
 }
 .result {
   border: 1px solid var(--line);
-  border-radius: 9px;
-  padding: 9px 10px;
+  border-radius: var(--r-lg);
+  padding: 10px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -694,8 +709,8 @@ watch(
 .result-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 11.5px;
+  gap: var(--sp-2);
+  font-size: var(--fs-sm);
 }
 .result-row span:first-child {
   color: var(--muted);
@@ -703,22 +718,21 @@ watch(
 }
 .result-row b {
   font-weight: 600;
-  font-size: 11.5px;
 }
 .result-list {
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: var(--r-lg);
   padding: 6px;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 .result-list .result-row {
-  padding: 5px 6px;
-  border-radius: 6px;
+  padding: 6px;
+  border-radius: var(--r-sm);
 }
 .result-list .result-row.best {
-  background: #f0fdf4;
+  background: var(--ok-soft);
 }
 .result-list .result-row .score {
   margin-left: auto;
@@ -732,19 +746,17 @@ watch(
 .cost {
   margin-left: auto;
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: var(--fs-xs);
 }
 .task-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  max-height: 260px;
-  overflow-y: auto;
+  gap: var(--sp-2);
 }
 .task-item {
   border: 1px solid var(--line);
-  border-radius: 9px;
-  padding: 8px;
+  border-radius: var(--r-lg);
+  padding: var(--sp-2);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -758,57 +770,30 @@ watch(
   flex: 1;
 }
 .algo-select {
-  width: 120px;
-  height: 26px;
-  font-size: 11px;
+  width: 132px;
 }
 .unassigned {
-  font-size: 10.5px;
-  color: var(--danger);
+  font-size: var(--fs-xs);
+  color: var(--danger-text);
   padding: 4px 6px;
 }
-.error {
-  font-size: 11px;
-  color: var(--danger);
-  background: #fef2f2;
-  border: 1px solid #fecaca;
-  border-radius: 8px;
-  padding: 7px 9px;
-  line-height: 1.5;
-}
 .reasons {
-  font-size: 10.5px;
+  font-size: var(--fs-xs);
   color: var(--muted);
   line-height: 1.5;
 }
 .monitor-head {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-.mini {
-  background: var(--panel-soft);
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  padding: 7px 9px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-.mini-label {
-  font-size: 10px;
-  color: var(--muted);
-}
-.mini-value {
-  font-size: 13px;
-  font-weight: 600;
+  gap: var(--sp-2);
 }
 .alert-line {
-  font-size: 11px;
-  color: #b45309;
-  background: #fffbeb;
-  border-radius: 6px;
-  padding: 5px 7px;
+  font-size: var(--fs-xs);
+  color: var(--warn-text);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-line);
+  border-radius: var(--r-sm);
+  padding: 6px 8px;
 }
 .range {
   width: 100%;
@@ -817,23 +802,23 @@ watch(
 .risk-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--sp-2);
 }
 .risk-head .score {
   margin-left: auto;
-  font-size: 16px;
+  font-size: 18px;
 }
 .bar-row {
   display: flex;
   align-items: center;
   gap: 7px;
-  font-size: 10.5px;
+  font-size: var(--fs-xs);
   color: var(--text-2);
 }
 .bar-row i {
   flex: 1;
-  height: 5px;
-  background: #e8edf5;
+  height: 6px;
+  background: var(--panel-sunken);
   border-radius: 3px;
   overflow: hidden;
 }

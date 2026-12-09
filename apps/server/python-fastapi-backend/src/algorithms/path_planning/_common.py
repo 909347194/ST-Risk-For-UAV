@@ -6,6 +6,9 @@ BOUNDS_KEYS = ("x_min", "x_max", "y_min", "y_max")
 #: 规划层与端点层（`model_id` 模式按真实足迹判定）共用这一口径，别各写一份。
 GOAL_ROOF_CLEARANCE_M = 10.0
 
+#: 终点在空地时至少要有的真高（米），也是库的飞行带下限。
+DEFAULT_GOAL_AGL_M = 10.0
+
 
 def validate_bounds(bounds: dict) -> None:
     """校验规划区域边界 — 缺键或非数值以 ValueError 明确拒绝

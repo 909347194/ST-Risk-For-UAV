@@ -127,20 +127,48 @@ export class AirspaceRepository {
     `) as unknown as CircleRow[];
   }
 
-  /** 单点净空（调用库里 airspace_clearance_m 函数） */
+  /**
+   * 单点净空：该点建筑顶高 + 局部米制坐标 + 周边 8 m 内最高建筑
+   *
+   * `nearby_max_m` 用来算「自动终点高度」：空地不是想飞 10 m 就能飞 10 m，
+   * 老城街面上两侧 10 多米高的楼会让 10 m 高度净空不足（库直接报
+   * start_or_goal_blocked），所以自动高度得按周边楼高抬。
+   */
   async clearance(
     modelId: string,
     lon: number,
     lat: number,
-  ): Promise<{ clearance_m: number; x: number; y: number } | null> {
+  ): Promise<{
+    clearance_m: number;
+    x: number;
+    y: number;
+    nearby_max_m: number;
+  } | null> {
     const rows = (await pgClient`
+      WITH m AS (
+        SELECT origin_x, origin_y, srid FROM airspace_models WHERE id = ${modelId}
+      ),
+      loc AS (
+        SELECT (ST_X(ST_Transform(ST_SetSRID(ST_MakePoint(${lon}, ${lat}), 4326), m.srid)) - m.origin_x)::float8 AS x,
+               (ST_Y(ST_Transform(ST_SetSRID(ST_MakePoint(${lon}, ${lat}), 4326), m.srid)) - m.origin_y)::float8 AS y
+        FROM m
+      )
       SELECT airspace_clearance_m(${modelId}, ${lon}, ${lat})::float8 AS clearance_m,
-             (ST_X(ST_Transform(ST_SetSRID(ST_MakePoint(${lon}, ${lat}), 4326), m.srid))
-              - m.origin_x)::float8 AS x,
-             (ST_Y(ST_Transform(ST_SetSRID(ST_MakePoint(${lon}, ${lat}), 4326), m.srid))
-              - m.origin_y)::float8 AS y
-      FROM airspace_models m WHERE m.id = ${modelId}
-    `) as unknown as { clearance_m: number; x: number; y: number }[];
+             loc.x, loc.y,
+             COALESCE((
+               SELECT MAX(o.height_m)
+               FROM airspace_obstacle_circles c
+               JOIN airspace_obstacles o ON o.id = c.obstacle_id, loc
+               WHERE c.model_id = ${modelId}
+                 AND sqrt((c.cx - loc.x) ^ 2 + (c.cy - loc.y) ^ 2) <= c.r + 8
+             ), 0)::float8 AS nearby_max_m
+      FROM loc
+    `) as unknown as {
+      clearance_m: number;
+      x: number;
+      y: number;
+      nearby_max_m: number;
+    }[];
     return rows[0] ?? null;
   }
 }
