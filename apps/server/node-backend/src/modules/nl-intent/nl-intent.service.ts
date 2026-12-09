@@ -24,6 +24,7 @@ import {
   normalizeCraft,
   pairCost,
   pickFleet,
+  pickFleetByCapability,
   pickFleetByCoverage,
   splitCraftsByText,
   uavCountInText,
@@ -448,15 +449,27 @@ export class NlIntentService {
           })
       : [];
 
+    // 同基站（所有机坐标重合）时「覆盖增益」恒为 0，会退化成按电量/id 挑。
+    // 改用载荷档位 + 历史架次选机，与 Python selection_penalty 同源。
+    const sameSpot =
+      uavs.length > 1 &&
+      uavs.every(
+        (u) =>
+          Math.abs(u.position.x - uavs[0].position.x) < 0.5 &&
+          Math.abs(u.position.y - uavs[0].position.y) < 0.5,
+      );
+
     // 没分组：按「就近覆盖」挑 N 架（每架负责离它最近的点），不再取离重心最近的几架
     const { picked, byCraft } = allGrouped
       ? pickFleet(uavs, fleetSize, slots, anchorOf(located))
       : {
-          picked: pickFleetByCoverage(
-            uavs,
-            fleetSize,
-            (located.length > 0 ? located : tasks).map((t) => t.position),
-          ),
+          picked: sameSpot
+            ? pickFleetByCapability(uavs, tasks, fleetSize)
+            : pickFleetByCoverage(
+                uavs,
+                fleetSize,
+                (located.length > 0 ? located : tasks).map((t) => t.position),
+              ),
           byCraft: new Map<number, UavRow>(),
         };
 

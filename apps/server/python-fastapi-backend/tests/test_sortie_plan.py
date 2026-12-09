@@ -87,7 +87,7 @@ def test_unassigned_reason_is_hard_constraint():
     )
     assert unassigned == ["t"]
     assert sorties == []
-    assert "超载" in reasons["t"][0]
+    assert "载荷余量不足" in reasons["t"][0]
 
 
 def test_unassigned_reason_is_capacity_shortage():

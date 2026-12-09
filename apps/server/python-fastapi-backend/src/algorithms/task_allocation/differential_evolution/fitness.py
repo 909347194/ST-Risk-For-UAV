@@ -67,6 +67,7 @@ def evaluate_constrained(
     energy_per_meter: float = 0.1,
     distance_matrix: np.ndarray | None = None,
     close_loop: bool = True,
+    payload_margin_ratio: float = 0.1,
 ) -> float:
     """约束感知适应度 (Zhao et al. 2012, Eq. 23)
 
@@ -92,6 +93,13 @@ def evaluate_constrained(
             continue
         route_dist = route_total_distance(dm, n_uav, n_task, uav_id, seq, close_loop=close_loop)
         speed = uavs[uav_id].speed
+
+        # 约束 4: 载荷（含余量）—— 两种分支都要判，否则 DE 会派超载/卡边
+        total_payload = sum(tasks[tid].payload_weight for tid in seq)
+        payload_limit = uavs[uav_id].max_payload * (1.0 - payload_margin_ratio)
+        if total_payload > payload_limit:
+            violations += (total_payload - payload_limit) / payload_limit
+
         if energy_enabled and plan_fn is not None:
             plan = plan_fn(uav_id, seq)
             if plan is not None:

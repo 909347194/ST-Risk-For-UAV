@@ -54,6 +54,7 @@ class DiscreteDESolver:
         sigma: float | None = None,
         energy_strategy: str = "dp",
         close_loop: bool = True,
+        payload_margin_ratio: float = 0.1,
     ):
         self.uavs = uavs
         self.tasks = tasks
@@ -106,6 +107,8 @@ class DiscreteDESolver:
         self.energy_strategy = energy_strategy
         # True = 路线必须飞回起点（基站）；False 仅供对照旧的开环口径与回归测试
         self.close_loop = close_loop
+        # 载荷余量：不允许刚好卡边
+        self.payload_margin_ratio = payload_margin_ratio
         # 航程/能量判定用纯距离；cost_matrix 的优先级权重只用于优化目标
         self.dist_matrix = build_distance_matrix(uavs, tasks, self.stations)
         self._energy_enabled = bool(self.stations) and energy_strategy != "none"
@@ -308,6 +311,7 @@ class DiscreteDESolver:
             energy_per_meter=self.config.energy_per_meter,
             distance_matrix=self.dist_matrix,
             close_loop=self.close_loop,
+            payload_margin_ratio=self.payload_margin_ratio,
         )
 
     # ———— 适应度 ————
@@ -392,6 +396,7 @@ def de_allocate(
     sigma: float | None = None,
     energy_strategy: str = "dp",
     close_loop: bool = True,
+    payload_margin_ratio: float = 0.1,
     **kwargs,
 ) -> tuple[list[TaskAllocation], list[str], list[RechargePlan]]:
     """差分进化任务分配 — 与 hungarian/auction 同签名
@@ -421,6 +426,7 @@ def de_allocate(
         sigma=sigma,
         energy_strategy=energy_strategy,
         close_loop=close_loop,
+        payload_margin_ratio=payload_margin_ratio,
     )
     allocation, _stats = solver.solve()
 

@@ -41,10 +41,13 @@ def _task(*, payload=1.0, time_limit=None, tid="task-a", x=DIST) -> Task:
 
 
 def test_payload_boundary():
-    # 3.0 kg 任务给 3.0 kg 机：恰好装得下 → 可行
-    assert capability_mask([_uav(payload=3.0)], [_task(payload=3.0)])[0, 0]
-    # 3.001 kg 超出 → 不可行
-    assert not capability_mask([_uav(payload=3.0)], [_task(payload=3.001)])[0, 0]
+    # 默认留 10% 余量：3.0 kg 机可用 2.7 kg，不允许刚好卡边
+    assert capability_mask([_uav(payload=3.0)], [_task(payload=2.7)])[0, 0]
+    assert not capability_mask([_uav(payload=3.0)], [_task(payload=2.71)])[0, 0]
+    # 只有显式关掉余量（margin=0）才允许装到满
+    assert capability_mask(
+        [_uav(payload=3.0)], [_task(payload=3.0)], payload_margin_ratio=0.0
+    )[0, 0]
 
 
 def test_energy_boundary():

@@ -1,5 +1,8 @@
 """任务分配算法公共模块 — 常量与代价/航程工具（DE / CW 共用）"""
 
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
 import numpy as np
 
 from src.domain.models import UAV, Task
@@ -114,41 +117,89 @@ def route_total_distance(
     return total
 
 
+@dataclass(frozen=True)
+class CapabilityContext:
+    """能力判定共用参数 — 规则之间共享，避免每条规则重复拆参数"""
+    energy_per_meter: float = 0.1
+    sigma_ratio: float = 0.1
+    payload_margin_ratio: float = 0.1
+    close_loop: bool = True
+
+
+#: 单条能力规则：返回 None 表示通过，返回字符串表示不可行的原因
+CapabilityRule = Callable[[UAV, Task, CapabilityContext], str | None]
+
+
+def _round_trip_distance(uav: UAV, task: Task, ctx: CapabilityContext) -> float:
+    d = distance(uav.position, task.position)
+    return d * 2.0 if ctx.close_loop else d
+
+
+def check_payload(uav: UAV, task: Task, ctx: CapabilityContext) -> str | None:
+    """载荷：留余量，不允许刚好卡边"""
+    limit = uav.max_payload * (1.0 - ctx.payload_margin_ratio)
+    if task.payload_weight > limit + 1e-9:
+        return (
+            f"载荷余量不足：需 {task.payload_weight:.1f} kg > 可用 {limit:.2f} kg"
+            f"（{uav.max_payload:.1f} kg 留 {ctx.payload_margin_ratio:.0%}）"
+        )
+    return None
+
+
+def check_energy(uav: UAV, task: Task, ctx: CapabilityContext) -> str | None:
+    """电量：往返能耗 + σ ≤ 电池"""
+    need = _round_trip_distance(uav, task, ctx) * ctx.energy_per_meter + ctx.sigma_ratio * uav.battery
+    if need > uav.battery + 1e-9:
+        return f"电量不足：往返+余量需 {need:.0f} Wh > 电池 {uav.battery:.0f} Wh"
+    return None
+
+
+def check_time(uav: UAV, task: Task, ctx: CapabilityContext) -> str | None:
+    """时限：往返总时长 ≤ time_limit（未给时限不判）"""
+    if task.time_limit is None:
+        return None
+    seconds = _round_trip_distance(uav, task, ctx) / uav.speed
+    if seconds > task.time_limit + 1e-9:
+        return f"超时：往返需 {seconds:.0f} s > 时限 {task.time_limit:.0f} s"
+    return None
+
+
+#: 默认规则集。新增能力（摄像/红外/喷灌）时在这里追加一条 check_*，
+#: `capability_mask` 与 `capability_reasons` 自动共用，不会出现判定与原因漂移。
+CAPABILITY_RULES: tuple[CapabilityRule, ...] = (check_payload, check_energy, check_time)
+
+
 def capability_mask(
     uavs: list[UAV],
     tasks: list[Task],
     *,
     energy_per_meter: float = 0.1,
     sigma_ratio: float = 0.1,
+    payload_margin_ratio: float = 0.1,
     close_loop: bool = True,
+    rules: Sequence[CapabilityRule] = CAPABILITY_RULES,
 ) -> np.ndarray:
     """(N_uav, N_task) 布尔矩阵：True = 这架机单独执行这个任务可行
 
-    三条**硬约束**（任何一条不满足即 False）：
-
-    * 载荷：``task.payload_weight ≤ uav.max_payload``
-    * 电量：``往返能耗 + σ ≤ battery``，σ = ``sigma_ratio × battery``
-    * 时限：``往返时长 ≤ task.time_limit``（未给时限不判）
-
+    逐条跑 ``rules``（默认载荷 / 电量 / 时限），任一不通过即不可行。
     这一层只管"单任务单独往返"；串飞后的总能耗/总时长由
     ``clarke_wright.capacity.feasible`` 与 DE 适应度按**整条路线**再判。
     两层不能合并：只做本层会放过超航程的串飞，只做路线层会让匈牙利
     把不可行对当正常代价去匹配。
     """
+    ctx = CapabilityContext(
+        energy_per_meter=energy_per_meter,
+        sigma_ratio=sigma_ratio,
+        payload_margin_ratio=payload_margin_ratio,
+        close_loop=close_loop,
+    )
     mask = np.ones((len(uavs), len(tasks)), dtype=bool)
-    tol = 1e-9
     for i, uav in enumerate(uavs):
-        sigma = sigma_ratio * uav.battery
         for j, task in enumerate(tasks):
-            d = distance(uav.position, task.position)
-            if close_loop:
-                d *= 2.0
-            if task.payload_weight > uav.max_payload + tol:
-                mask[i, j] = False
-            elif d * energy_per_meter + sigma > uav.battery + tol:
-                mask[i, j] = False
-            elif task.time_limit is not None and d / uav.speed > task.time_limit + tol:
-                mask[i, j] = False
+            for rule in rules:
+                if rule(uav, task, ctx) is not None:
+                    mask[i, j] = False
+                    break
     return mask
 
 
@@ -158,22 +209,66 @@ def capability_reasons(
     *,
     energy_per_meter: float = 0.1,
     sigma_ratio: float = 0.1,
+    payload_margin_ratio: float = 0.1,
     close_loop: bool = True,
+    rules: Sequence[CapabilityRule] = CAPABILITY_RULES,
 ) -> list[str]:
     """逐条说明为什么这架机执行不了这个任务；空列表 = 可行
 
-    与 ``capability_mask`` 同口径，只用于给 unassigned 任务写原因，
-    不参与判定（判定走掩码，避免逐对构造字符串拖慢求解）。
+    与 ``capability_mask`` 共用同一套规则，只用于给 unassigned 任务写原因。
     """
-    reasons: list[str] = []
-    d = distance(uav.position, task.position)
-    if close_loop:
-        d *= 2.0
-    if task.payload_weight > uav.max_payload + 1e-9:
-        reasons.append(f"超载：需 {task.payload_weight:.1f} kg > 载 {uav.max_payload:.1f} kg")
-    need = d * energy_per_meter + sigma_ratio * uav.battery
-    if need > uav.battery + 1e-9:
-        reasons.append(f"电量不足：往返+余量需 {need:.0f} Wh > 电池 {uav.battery:.0f} Wh")
-    if task.time_limit is not None and d / uav.speed > task.time_limit + 1e-9:
-        reasons.append(f"超时：往返需 {d / uav.speed:.0f} s > 时限 {task.time_limit:.0f} s")
-    return reasons
+    ctx = CapabilityContext(
+        energy_per_meter=energy_per_meter,
+        sigma_ratio=sigma_ratio,
+        payload_margin_ratio=payload_margin_ratio,
+        close_loop=close_loop,
+    )
+    return [reason for rule in rules if (reason := rule(uav, task, ctx)) is not None]
+
+
+# ── 选机打分：只在可行集内打破"同价"僵局，不改变真实最优 ──────────
+#: 载荷档位权重与使用次数权重（和 = 1）
+SELECTION_PAYLOAD_W = 0.7
+SELECTION_USAGE_W = 0.3
+#: 载荷档位边界：可用载荷 / 任务载荷
+#:  ≤1.3 刚好够用 / ≤2.5 明显富余 / >2.5 大机小用
+PAYLOAD_TIER_1 = 1.3
+PAYLOAD_TIER_2 = 2.5
+
+
+def selection_penalty(
+    uav: UAV,
+    task: Task,
+    *,
+    payload_margin_ratio: float = 0.1,
+    usage: int = 0,
+    max_usage: int = 1,
+) -> float:
+    """一架机执行一个任务的"合适度惩罚"，[0,1]，越小越合适
+
+    单基站下同一任务对每架机的距离相同，匈牙利会退化成"由扫描顺序决定"。
+    这个函数据此换成有业务含义的判据：
+
+    * **载荷档位**：按 ``可用载荷 / 任务载荷`` 分三档，优先"刚好够用"，
+      避免 8 kg 机去送 1 kg 件。电量安全已经由 10% 余量与往返能耗判定兜住，
+      不再二次加权——否则会变成"电池越大越优先"，反而把 1500 Wh 的长航时机
+      浪费在 1 kg 的活上；
+    * **使用次数**：飞得少的优先，避免固定几架被反复派。
+
+    它只应作为**极小的附加项**乘进代价矩阵（见 ``selection_weight``），
+    量级必须远小于最小真实代价差——不同价时不影响最优，同价时才决定胜负。
+    """
+    payload_limit = uav.max_payload * (1.0 - payload_margin_ratio)
+    ratio = payload_limit / max(task.payload_weight, 1e-6)
+    if ratio <= PAYLOAD_TIER_1:
+        payload_tier = 0
+    elif ratio <= PAYLOAD_TIER_2:
+        payload_tier = 1
+    else:
+        payload_tier = 2
+
+    usage_pressure = min(1.0, usage / max(max_usage, 1))
+    return (
+        SELECTION_PAYLOAD_W * (payload_tier / 2.0)
+        + SELECTION_USAGE_W * usage_pressure
+    )

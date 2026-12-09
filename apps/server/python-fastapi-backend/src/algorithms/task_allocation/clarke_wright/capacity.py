@@ -22,6 +22,7 @@ def feasible(
     *,
     distance_matrix: np.ndarray | None = None,
     close_loop: bool = True,
+    payload_margin_ratio: float = 0.1,
     e_matrix=None,
     stations=None,
     station_indices=None,
@@ -46,7 +47,8 @@ def feasible(
     total_payload = sum(
         tasks[tid].payload_weight for route in route_list for tid in route
     )
-    if total_payload > uavs[uav_idx].max_payload:
+    payload_limit = uavs[uav_idx].max_payload * (1.0 - payload_margin_ratio)
+    if total_payload > payload_limit:
         return False
     # —— 能量检查（仅 energy 层启用时；构造期快检: 直飞或插站可行即放行）——
     if e_matrix is not None:
@@ -81,6 +83,7 @@ def rebalance(
     *,
     distance_matrix: np.ndarray | None = None,
     close_loop: bool = True,
+    payload_margin_ratio: float = 0.1,
 ) -> None:
     """构造后修复：超容 UAV 路线末尾任务移交给最小代价增量且不超容的目标
 
@@ -94,7 +97,8 @@ def rebalance(
         any_moved = False
         for uav_idx in range(n_uav):
             if feasible(cost_matrix, n_uav, n_task, uavs, tasks, uav_max_ranges, uav_idx, routes[uav_idx],
-                        distance_matrix=distance_matrix, close_loop=close_loop):
+                        distance_matrix=distance_matrix, close_loop=close_loop,
+                        payload_margin_ratio=payload_margin_ratio):
                 continue
             for route in reversed(routes[uav_idx]):
                 task = route[-1]
@@ -111,7 +115,8 @@ def rebalance(
                         candidate = [[task]]
                         inc = cost_matrix[target, n_uav + task]
                     if not feasible(cost_matrix, n_uav, n_task, uavs, tasks, uav_max_ranges, target, candidate,
-                                    distance_matrix=distance_matrix, close_loop=close_loop):
+                                    distance_matrix=distance_matrix, close_loop=close_loop,
+                                    payload_margin_ratio=payload_margin_ratio):
                         continue
                     if inc < best_inc:
                         best_inc = inc

@@ -1230,7 +1230,17 @@ export const useMissionStore = defineStore('workspace-mission', () => {
   }
 
   /** 单机巡回选机：按「起飞点 → 各点 →（返航）」总耗时最小的在队机 */
-  function pickTourUav(stops: Array<{ x: number; y: number }>, returnHome: boolean): Uav {
+  /** 载荷档位：与 Node `pickFleetByCapability` / Python `selection_penalty` 同源 */
+  function payloadTier(maxPayload: number, payload: number): number {
+    const ratio = (maxPayload * 0.9) / Math.max(payload, 1e-6);
+    return ratio <= 1.3 ? 0 : ratio <= 2.5 ? 1 : 2;
+  }
+
+  function pickTourUav(
+    stops: Array<{ x: number; y: number }>,
+    returnHome: boolean,
+    totalPayload: number,
+  ): Uav {
     const fleet = useFleetStore();
     const pool = fleet.uavs.filter((u) => u.status !== 'offline' && u.status !== 'maintenance');
     const candidates = pool.length > 0 ? pool : fleet.uavs;
@@ -1247,7 +1257,21 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       return total / Math.max(1, uav.speed || draft.speed);
     };
 
-    return candidates.reduce((best, uav) => (cost(uav) < cost(best) ? uav : best), candidates[0]);
+    // 同基站下所有机距离全等，cost 只由速度决定 → 会永远派最快的重载机。
+    // 距离打平时改比载荷档位（避免大机小用），再比 id 保证确定性。
+    let best = candidates[0];
+    for (const uav of candidates.slice(1)) {
+      const c = cost(uav);
+      const bc = cost(best);
+      if (c < bc - 1e-9) {
+        best = uav;
+      } else if (Math.abs(c - bc) <= 1e-9) {
+        const tier = payloadTier(uav.max_payload, totalPayload);
+        const bestTier = payloadTier(best.max_payload, totalPayload);
+        if (tier < bestTier || (tier === bestTier && uav.id < best.id)) best = uav;
+      }
+    }
+    return best;
   }
 
   /**
@@ -1275,7 +1299,11 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     const cruiseAlt = clampAlt(altOverride ?? altitudeFromText(text) ?? draft.flightAltitude);
     const returnHome = parsed.returnHome !== false;
 
-    const assignee = pickTourUav(stops, returnHome);
+    const assignee = pickTourUav(
+      stops,
+      returnHome,
+      usable.reduce((sum, { task }) => sum + (task.payload_weight ?? 1), 0),
+    );
     const start = uavLonLat(assignee.id) ?? preferredStartLonLat() ?? { ...DEFAULT_START };
 
     const guard = spaceGuard();

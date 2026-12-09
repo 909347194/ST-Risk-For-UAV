@@ -4,7 +4,11 @@ import itertools
 
 from src.domain.models import UAV, Task, TaskAllocation
 from src.utils.utils import distance
-from src.algorithms.task_allocation._common import BIG_COST, capability_mask
+from src.algorithms.task_allocation._common import (
+    BIG_COST,
+    capability_mask,
+    selection_penalty,
+)
 
 PRIORITY_WEIGHT = {"low": 1.0, "medium": 1.5, "high": 2.0, "urgent": 3.0}
 
@@ -125,6 +129,9 @@ def hungarian_allocate(
     round_trip: bool = True,
     energy_per_meter: float = 0.1,
     sigma_ratio: float = 0.1,
+    payload_margin_ratio: float = 0.1,
+    usage: dict[str, int] | None = None,
+    selection_weight: float = 1e-3,
     **kwargs,
 ) -> tuple[list[TaskAllocation], list[str]]:
     """使用匈牙利算法进行任务分配
@@ -158,12 +165,32 @@ def hungarian_allocate(
 
     if cost_matrix is None:
         cost_matrix = _build_cost_matrix(uavs, tasks, round_trip=round_trip)
+        if selection_weight > 0:
+            # 同基站下代价常完全相同：加一个远小于最小真实代价差的附加项，
+            # 只在"同价"时决定胜负，不同价时不影响真实最优
+            usage_map = {u.id: int(getattr(u, "sortie_count", 0) or 0) for u in uavs}
+            if usage:
+                usage_map.update(usage)      # 显式传入优先于机队自带计数
+            max_usage = max(usage_map.values(), default=0) or 1
+            cost_matrix = [
+                [
+                    c + selection_weight * selection_penalty(
+                        uavs[i], tasks[j],
+                        payload_margin_ratio=payload_margin_ratio,
+                        usage=usage_map.get(uavs[i].id, 0),
+                        max_usage=max_usage,
+                    )
+                    for j, c in enumerate(row)
+                ]
+                for i, row in enumerate(cost_matrix)
+            ]
 
     if capability:
         mask = capability_mask(
             uavs, tasks,
             energy_per_meter=energy_per_meter,
             sigma_ratio=sigma_ratio,
+            payload_margin_ratio=payload_margin_ratio,
         )
         # 新建矩阵，不改调用方传入的对象
         cost_matrix = [

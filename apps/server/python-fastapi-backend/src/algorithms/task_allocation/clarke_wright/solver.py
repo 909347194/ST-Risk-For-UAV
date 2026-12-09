@@ -37,6 +37,7 @@ class ClarkeWrightSolver:
         sigma: float | None = None,
         energy_strategy: str = "greedy",
         close_loop: bool = True,
+        payload_margin_ratio: float = 0.1,
     ):
         if energy_strategy not in ("greedy", "dp", "none"):
             raise ValueError(
@@ -54,6 +55,8 @@ class ClarkeWrightSolver:
         self.energy_strategy = energy_strategy
         # True = 路线必须飞回起点（基站）；False 仅供对照旧的开环口径与回归测试
         self.close_loop = close_loop
+        # 载荷余量：不允许刚好卡边（高原风/悬停/爬升都要吃余量）
+        self.payload_margin_ratio = payload_margin_ratio
         self._energy_enabled = bool(self.stations) and energy_strategy != "none"
         if self._energy_enabled and energy_per_meter <= 0:
             raise ValueError(f"energy_per_meter 必须 > 0，当前: {energy_per_meter}")
@@ -94,6 +97,7 @@ class ClarkeWrightSolver:
             route_list,
             distance_matrix=self.dist_matrix,
             close_loop=self.close_loop,
+            payload_margin_ratio=self.payload_margin_ratio,
             e_matrix=self.e_matrix,
             stations=self.stations,
             station_indices=self.station_indices,
@@ -223,6 +227,7 @@ class ClarkeWrightSolver:
                             self.cost_matrix, self.N_uav, self.N_task, self.uavs, self.tasks,
                             self.uav_max_ranges, target, routes[target] + [[task]],
                             distance_matrix=self.dist_matrix, close_loop=self.close_loop,
+                            payload_margin_ratio=self.payload_margin_ratio,
                         ):
                             routes[uav_idx].remove(route)
                             route.pop()
@@ -267,6 +272,7 @@ class ClarkeWrightSolver:
             routes,
             distance_matrix=self.dist_matrix,
             close_loop=self.close_loop,
+            payload_margin_ratio=self.payload_margin_ratio,
         )
 
     # ———— 转为 DE 个体编码 ————
@@ -285,6 +291,7 @@ def clarke_wright_allocate(
     sigma: float | None = None,
     energy_strategy: str = "greedy",
     close_loop: bool = True,
+    payload_margin_ratio: float = 0.1,
     **kwargs,
 ) -> tuple[list[TaskAllocation], list[str], list[RechargePlan]]:
     """Clarke-Wright 任务分配 — 与 hungarian/auction/de 同签名
@@ -305,6 +312,7 @@ def clarke_wright_allocate(
         sigma=sigma,
         energy_strategy=energy_strategy,
         close_loop=close_loop,
+        payload_margin_ratio=payload_margin_ratio,
     )
     routes = solver.solve()
     plans = solver.build_recharge_plans(routes)  # 能量修复会就地改写 routes, 先取 plans
