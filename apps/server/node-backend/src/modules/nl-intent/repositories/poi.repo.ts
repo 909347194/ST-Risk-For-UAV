@@ -103,7 +103,13 @@ export class PoiRepo {
           WHERE p.name_norm = q.q
              OR q.q = ANY(p.aliases)
              OR p.name_norm LIKE '%' || q.q || '%'
-             OR q.q LIKE '%' || p.name_norm || '%'
+             -- 反向包含必须**长度相当**才允许：否则「拉萨市第二小学」会命中
+             -- 库里的「拉萨」(2 字)，再按 length ASC 排第一，直接落到火车站。
+             -- 保留缩写场景（用户说「八廓街道」，库里叫「八廓街」）。
+             OR (
+               q.q LIKE '%' || p.name_norm || '%'
+               AND char_length(p.name_norm) >= char_length(q.q) * 0.5
+             )
           ORDER BY (p.name_norm = q.q) DESC,
                    (q.q = ANY(p.aliases)) DESC,
                    (p.name_norm LIKE q.q || '%') DESC,
@@ -189,7 +195,9 @@ export class PoiRepo {
     try {
       const rows = (await pgClient`
         SELECT name FROM pois
-        WHERE name_norm LIKE ${head + '%'} OR name_norm LIKE ${'%' + head + '%'}
+        WHERE (name_norm LIKE ${head + '%'} OR name_norm LIKE ${'%' + head + '%'})
+          -- 排除 2 字短名：查「拉萨市第二小学」时「拉萨」会排第一，用户一选就错
+          AND char_length(name_norm) >= 3
         ORDER BY (name_norm LIKE ${head + '%'}) DESC, length(name_norm) ASC
         LIMIT ${limit}
       `) as unknown as { name: string }[];
