@@ -312,14 +312,17 @@ def clarke_wright_allocate(
     allocations: list[TaskAllocation] = []
     for uav_idx in range(len(uavs)):
         uav = uavs[uav_idx]
-        for route in routes[uav_idx]:
+        for route_idx, route in enumerate(routes[uav_idx]):
             seg_costs = solver.route_segment_costs(uav_idx, route)
+            route_id = f"{uav.id}#{route_idx}"
             for k, tid in enumerate(route):
                 allocations.append(
                     TaskAllocation(
                         uav_id=uav.id,
                         task_id=tasks[tid].id,
                         estimated_cost=seg_costs[k],
+                        route_id=route_id,
+                        route_seq=k,
                     )
                 )
     return allocations, [], plans

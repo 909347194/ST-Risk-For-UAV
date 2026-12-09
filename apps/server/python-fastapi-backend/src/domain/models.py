@@ -68,6 +68,26 @@ class TaskAllocation(BaseModel):
     uav_id: str
     task_id: str
     estimated_cost: float = Field(ge=0, description="预估代价")
+    #: 同一趟出航的路线标识（同机同批任务共享）；空串表示按 uav_id 归组
+    route_id: str = Field(default="", description="架次/路线标识")
+    #: 该任务在本趟路线中的访问顺序（0 起）
+    route_seq: int = Field(default=0, ge=0, description="路线内顺序")
+
+
+class SortiePlan(BaseModel):
+    """一个架次 — 一次出航串飞若干任务后返回基地（单基站 + 必返航）
+
+    与 TaskAllocation 的分工：allocations 是「谁飞哪个点」的平铺事实，
+    SortiePlan 是「这趟怎么飞」——含顺序、去程/返程距离、总时长与能耗。
+    """
+    uav_id: str
+    task_ids: list[str] = Field(default_factory=list, description="访问顺序")
+    go_distance: float = Field(ge=0, description="基地 → 各任务（含任务间）")
+    return_distance: float = Field(ge=0, description="最后一个任务 → 基地")
+    total_distance: float = Field(ge=0)
+    total_duration: float = Field(ge=0, description="秒，按该机速度")
+    total_energy: float = Field(ge=0, description="Wh")
+    feasible: bool = True
 
 
 # ── 路径 ──────────────────────────────────────────────

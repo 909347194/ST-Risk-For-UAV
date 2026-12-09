@@ -428,12 +428,15 @@ def de_allocate(
     for uav_idx, seq in allocation.items():
         costs = solver.compute_path_costs({uav_idx: seq})[uav_idx]
         uav = uavs[uav_idx]
+        route_id = f"{uav.id}#0"     # DE 的编码每机只产生一条路线
         for k, task_idx in enumerate(seq):
             allocations.append(
                 TaskAllocation(
                     uav_id=uav.id,
                     task_id=tasks[task_idx].id,
                     estimated_cost=costs[k],
+                    route_id=route_id,
+                    route_seq=k,
                 )
             )
     plans = solver.recharge_plans(allocation)

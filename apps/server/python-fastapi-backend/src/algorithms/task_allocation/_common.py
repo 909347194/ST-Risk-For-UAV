@@ -150,3 +150,30 @@ def capability_mask(
             elif task.time_limit is not None and d / uav.speed > task.time_limit + tol:
                 mask[i, j] = False
     return mask
+
+
+def capability_reasons(
+    uav: UAV,
+    task: Task,
+    *,
+    energy_per_meter: float = 0.1,
+    sigma_ratio: float = 0.1,
+    close_loop: bool = True,
+) -> list[str]:
+    """逐条说明为什么这架机执行不了这个任务；空列表 = 可行
+
+    与 ``capability_mask`` 同口径，只用于给 unassigned 任务写原因，
+    不参与判定（判定走掩码，避免逐对构造字符串拖慢求解）。
+    """
+    reasons: list[str] = []
+    d = distance(uav.position, task.position)
+    if close_loop:
+        d *= 2.0
+    if task.payload_weight > uav.max_payload + 1e-9:
+        reasons.append(f"超载：需 {task.payload_weight:.1f} kg > 载 {uav.max_payload:.1f} kg")
+    need = d * energy_per_meter + sigma_ratio * uav.battery
+    if need > uav.battery + 1e-9:
+        reasons.append(f"电量不足：往返+余量需 {need:.0f} Wh > 电池 {uav.battery:.0f} Wh")
+    if task.time_limit is not None and d / uav.speed > task.time_limit + 1e-9:
+        reasons.append(f"超时：往返需 {d / uav.speed:.0f} s > 时限 {task.time_limit:.0f} s")
+    return reasons

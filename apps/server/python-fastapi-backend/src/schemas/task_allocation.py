@@ -36,11 +36,30 @@ class UAVRechargePlanOut(BaseModel):
     charges: list[ChargeEventOut] = Field(default_factory=list)
 
 
+class SortiePlanOut(BaseModel):
+    """一个架次：一次出航串飞若干任务后返回基地"""
+    uav_id: str
+    task_ids: list[str] = Field(description="访问顺序")
+    go_distance: float = Field(ge=0, description="基地 → 各任务（含任务间）")
+    return_distance: float = Field(ge=0, description="最后一个任务 → 基地")
+    total_distance: float = Field(ge=0)
+    total_duration: float = Field(ge=0, description="秒")
+    total_energy: float = Field(ge=0, description="Wh")
+    feasible: bool
+
+
 class AllocateResponse(BaseModel):
     """任务分配结果"""
     allocations: list[TaskAllocation]
     unassigned_tasks: list[str] = Field(description="未能分配的任务 ID")
+    unassigned_reasons: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description="每个未分配任务的原因：硬约束不可行，或运力不足",
+    )
     algorithm_used: str
+    sorties: list[SortiePlanOut] = Field(
+        default_factory=list, description="架次：每趟出航的任务顺序与去/返程距离"
+    )
     recharge_plans: list[UAVRechargePlanOut] = Field(default_factory=list, description="补给计划（每条路线一条）")
 
 

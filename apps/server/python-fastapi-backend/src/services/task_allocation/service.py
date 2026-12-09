@@ -1,8 +1,10 @@
 """④ 任务分配 — 分配编排"""
 
-from src.domain.models import UAV, Task, TaskAllocation
+from src.domain.models import UAV, Task, TaskAllocation, SortiePlan
 from src.algorithms import get_algorithm, list_algorithms, AlgorithmCategory
+from src.algorithms.task_allocation._common import capability_reasons
 from src.algorithms.task_allocation.energy import RechargePlan
+from src.utils.utils import distance
 
 
 def _resolve_strategy(algorithm: str, strategy: str) -> str:
@@ -74,3 +76,116 @@ def allocate_with_plans(
 def list_available_algorithms() -> list[dict]:
     """列出可用的任务分配算法"""
     return list_algorithms(AlgorithmCategory.TASK_ALLOCATION)
+
+
+# ── 架次结构：allocations（谁飞哪个点）→ sorties（这趟怎么飞）──────────
+
+def build_sorties(
+    uavs: list[UAV],
+    tasks: list[Task],
+    allocations: list[TaskAllocation],
+    energy_per_meter: float = 0.1,
+) -> list[SortiePlan]:
+    """按 route_id 聚合出架次，补上去程/返程距离、总时长与能耗
+
+    allocations 是平铺的 uav→task 事实，顺序信息只在 route_seq 里；
+    没有 route_id 时按 uav_id 归组（兼容旧算法输出）。
+    """
+    uav_by_id = {u.id: u for u in uavs}
+    task_by_id = {t.id: t for t in tasks}
+    groups: dict[str, list[TaskAllocation]] = {}
+    for alloc in allocations:
+        key = alloc.route_id or f"{alloc.uav_id}#0"
+        groups.setdefault(key, []).append(alloc)
+
+    sorties: list[SortiePlan] = []
+    for items in groups.values():
+        items.sort(key=lambda a: a.route_seq)
+        uav = uav_by_id.get(items[0].uav_id)
+        if uav is None:
+            continue
+        points = [uav.position] + [
+            task_by_id[a.task_id].position for a in items if a.task_id in task_by_id
+        ]
+        legs = [distance(points[i], points[i + 1]) for i in range(len(points) - 1)]
+        go = sum(legs)
+        back = distance(points[-1], uav.position) if len(points) > 1 else 0.0
+        total = go + back
+        sigma = 0.1 * uav.battery
+        max_range = uav.battery / energy_per_meter if energy_per_meter > 0 else float("inf")
+        sorties.append(
+            SortiePlan(
+                uav_id=uav.id,
+                task_ids=[a.task_id for a in items],
+                go_distance=go,
+                return_distance=back,
+                total_distance=total,
+                total_duration=total / uav.speed if uav.speed > 0 else 0.0,
+                total_energy=total * energy_per_meter,
+                feasible=total <= max_range and total * energy_per_meter + sigma <= uav.battery,
+            )
+        )
+    return sorties
+
+
+def build_unassigned_reasons(
+    uavs: list[UAV],
+    tasks: list[Task],
+    unassigned_task_ids: list[str],
+    *,
+    energy_per_meter: float = 0.1,
+    sigma_ratio: float = 0.1,
+) -> dict[str, list[str]]:
+    """给每个未分配任务写明原因：没有可行机，还是运力不足
+
+    区分这两类很重要——前者是硬约束（换算法也没用），后者是机少任务多
+    （加机或分批就能解决）。
+    """
+    task_by_id = {t.id: t for t in tasks}
+    reasons: dict[str, list[str]] = {}
+    for tid in unassigned_task_ids:
+        task = task_by_id.get(tid)
+        if task is None:
+            reasons[tid] = ["任务不存在于本次请求"]
+            continue
+        details: list[str] = []
+        feasible_uavs: list[str] = []
+        for uav in uavs:
+            why = capability_reasons(
+                uav, task,
+                energy_per_meter=energy_per_meter,
+                sigma_ratio=sigma_ratio,
+            )
+            if why:
+                details.append(f"{uav.id}: {'；'.join(why)}")
+            else:
+                feasible_uavs.append(uav.id)
+        if feasible_uavs:
+            reasons[tid] = [
+                f"运力不足：{len(feasible_uavs)} 架可行但已被占用或机数少于任务数"
+                f"（可行机：{'、'.join(feasible_uavs)}）"
+            ]
+        else:
+            reasons[tid] = details or ["无可用无人机"]
+    return reasons
+
+
+def allocate_full(
+    uavs: list[UAV],
+    tasks: list[Task],
+    algorithm: str = "hungarian",
+    params: dict | None = None,
+    stations: list | None = None,
+    sigma: float | None = None,
+    energy_strategy: str = "auto",
+) -> tuple[list[TaskAllocation], list[str], list[RechargePlan], list[SortiePlan], dict[str, list[str]]]:
+    """分配 + 架次 + 未分配原因，一次返回（端点与前端用这个）"""
+    allocations, unassigned, plans = _run(
+        uavs, tasks, algorithm, params, stations, sigma, energy_strategy
+    )
+    epm = float((params or {}).get("energy_per_meter", 0.1))
+    sorties = build_sorties(uavs, tasks, allocations, energy_per_meter=epm)
+    reasons = build_unassigned_reasons(
+        uavs, tasks, unassigned, energy_per_meter=epm
+    )
+    return allocations, unassigned, plans, sorties, reasons

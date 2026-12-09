@@ -41,3 +41,7 @@ class AllocationItemModel(Base):
     uav_id = Column(String, nullable=False, index=True)
     task_id = Column(String, nullable=False, index=True)
     estimated_cost = Column(Float, nullable=False)
+    #: 同一趟出航的路线标识（`<uav_id>#<序号>`）；空 = 历史数据
+    route_id = Column(String, nullable=True)
+    #: 该任务在本趟路线中的访问顺序（0 起）
+    route_seq = Column(Integer, nullable=True)

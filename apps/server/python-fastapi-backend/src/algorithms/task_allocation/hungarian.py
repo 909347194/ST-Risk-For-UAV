@@ -186,6 +186,8 @@ def hungarian_allocate(
                 uav_id=uavs[uav_idx].id,
                 task_id=tasks[task_idx].id,
                 estimated_cost=cost,
+                route_id=f"{uavs[uav_idx].id}#0",   # 匈牙利每机最多一个任务
+                route_seq=0,
             )
         )
         assigned_task_indices.add(task_idx)
