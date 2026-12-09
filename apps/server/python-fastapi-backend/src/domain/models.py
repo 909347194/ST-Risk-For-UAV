@@ -13,6 +13,19 @@ class Position(BaseModel):
     z: float = 0.0
 
 
+# ── 基站 ──────────────────────────────────────────────
+
+class BaseStation(BaseModel):
+    """基站 — 无人机统一派出点
+
+    单基站场景下所有机共用同一个 position；返航代价以它为终点。
+    坐标口径：与 UAV.position 相同的局部米制平面坐标。
+    """
+    id: str
+    name: str
+    position: Position
+
+
 # ── 无人机 ────────────────────────────────────────────
 
 class UAV(BaseModel):
@@ -23,6 +36,8 @@ class UAV(BaseModel):
     max_payload: float = Field(ge=0, description="最大载荷 (kg)")
     battery: float = Field(gt=0, description="电池容量 (Wh)")
     status: UAVStatus = UAVStatus.IDLE
+    #: 所属基站；None = 使用机队默认基站（单基站场景下等价）
+    base_id: str | None = None
 
 
 class UAVHealthSnapshot(BaseModel):
