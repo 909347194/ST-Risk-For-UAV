@@ -904,6 +904,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     algorithm?: string;
     stations?: Array<{ id: string; position: { x: number; y: number; z: number }; power: number; slots: number }>;
     energy_strategy?: string;
+    require_all_uavs?: boolean;
   }) {
     const session = useSessionStore();
     const guard = spaceGuard();
@@ -915,6 +916,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         algorithm: req.algorithm ?? draft.allocationAlgorithm,
         stations: req.stations ?? [],
         energy_strategy: req.energy_strategy ?? 'none',
+        require_all_uavs: req.require_all_uavs ?? false,
       });
       const detail = `${result.allocations.length} 条分配 · ${result.unassigned_tasks.length} 个未分配 · ${result.algorithm_used}`;
       if (!guard.isCurrent()) {
@@ -1734,6 +1736,9 @@ export const useMissionStore = defineStore('workspace-mission', () => {
           algorithm,
           stations: parsed.request.stations,
           energy_strategy: parsed.request.energy_strategy,
+          // 用户说了"派 N 架"：N 架都要出勤。cw/de 会把多点串给同一架、
+          // 让其它机闲置，看起来像"只派了两架"。
+          require_all_uavs: Boolean(parsed.fleetSize),
         });
 
     // 已经切到别的对话：分配结果只记回原对话，不建当前任务卡

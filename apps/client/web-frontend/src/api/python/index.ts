@@ -89,6 +89,8 @@ export const pythonApi = {
     stations?: Array<{ id: string; position: { x: number; y: number; z: number }; power: number; slots: number }>;
     sigma?: number;
     energy_strategy?: string;
+    /** 点名的每架机都必须出一趟（cw/de 会把多点串给同机、让其它机闲置） */
+    require_all_uavs?: boolean;
   }) {
     const { data } = await http.post<AllocationResult>('/tasks/allocate', payload);
     return data;

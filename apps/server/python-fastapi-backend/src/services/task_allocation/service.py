@@ -2,7 +2,7 @@
 
 from src.domain.models import UAV, Task, TaskAllocation, SortiePlan
 from src.algorithms import get_algorithm, list_algorithms, AlgorithmCategory
-from src.algorithms.task_allocation._common import capability_reasons
+from src.algorithms.task_allocation._common import capability_reasons, spread_to_all_uavs
 from src.algorithms.task_allocation.energy import RechargePlan
 from src.utils.utils import distance
 
@@ -178,12 +178,20 @@ def allocate_full(
     stations: list | None = None,
     sigma: float | None = None,
     energy_strategy: str = "auto",
+    require_all_uavs: bool = False,
 ) -> tuple[list[TaskAllocation], list[str], list[RechargePlan], list[SortiePlan], dict[str, list[str]]]:
-    """分配 + 架次 + 未分配原因，一次返回（端点与前端用这个）"""
+    """分配 + 架次 + 未分配原因，一次返回（端点与前端用这个）
+
+    ``require_all_uavs``: 用户点名了架数时置 True。cw/de 会为省代价把多个点串给
+    同一架机、让另一架闲置，而"派三架"是**出勤要求**不是上限——此时把串飞里
+    多出来的任务匀给闲置机（``spread_to_all_uavs``），搬不动就保持原样。
+    """
     allocations, unassigned, plans = _run(
         uavs, tasks, algorithm, params, stations, sigma, energy_strategy
     )
     epm = float((params or {}).get("energy_per_meter", 0.1))
+    if require_all_uavs:
+        spread_to_all_uavs(uavs, tasks, allocations, energy_per_meter=epm)
     sorties = build_sorties(uavs, tasks, allocations, energy_per_meter=epm)
     reasons = build_unassigned_reasons(
         uavs, tasks, unassigned, energy_per_meter=epm

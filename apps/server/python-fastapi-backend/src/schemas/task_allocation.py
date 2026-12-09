@@ -17,6 +17,10 @@ class AllocateRequest(BaseModel):
     stations: list[ChargingStation] = Field(default_factory=list, description="充电站列表（仅 cw/de 使用）")
     sigma: float | None = Field(default=None, gt=0, description="安全余量 (Wh)，缺省 0.1×电池")
     energy_strategy: str = Field(default="auto", description="充电策略 greedy|dp|none|auto")
+    require_all_uavs: bool = Field(
+        default=False,
+        description="点名的每架机都必须出一趟（cw/de 会把多点串给同机、让其它机闲置）",
+    )
 
 
 class ChargeEventOut(BaseModel):

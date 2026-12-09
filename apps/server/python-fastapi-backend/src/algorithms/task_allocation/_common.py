@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from src.domain.models import UAV, Task
+from src.domain.models import UAV, Task, TaskAllocation
 from src.utils.utils import distance
 
 PRIORITY_WEIGHT = {"low": 1.0, "medium": 1.5, "high": 2.0, "urgent": 3.0}
@@ -272,3 +272,132 @@ def selection_penalty(
         SELECTION_PAYLOAD_W * (payload_tier / 2.0)
         + SELECTION_USAGE_W * usage_pressure
     )
+
+
+# ── 出勤均衡：点名的每架机都要有一趟 ────────────────────────────────
+
+def spread_to_all_uavs(
+    uavs: list[UAV],
+    tasks: list[Task],
+    allocations: list[TaskAllocation],
+    *,
+    energy_per_meter: float = 0.1,
+    sigma_ratio: float = 0.1,
+    payload_margin_ratio: float = 0.1,
+) -> list[TaskAllocation]:
+    """把串飞里多出来的任务匀给闲置机，让点名的每架机都出一趟
+
+    ``cw`` / ``de`` 以总代价最小为目标，会把多个点串给同一架机、让另一架闲置。
+    用户说"派三架"，看到的是"只飞了两架"——语义上不对：点名架数是**出勤要求**，
+    不是"最多用几架"。
+
+    这里只做一次最小修补：从"一架机串了 ≥2 个点"的路线里搬一个点给闲置机，
+    前提是 ``capability_mask`` 判定这架机单独飞这个点可行（载荷/电量/时限）。
+    搬不动就保持原样——宁可如实少派一架，也不派飞不了的架次。
+
+    原地修改并返回同一个列表；只重算被搬任务的 ``estimated_cost``（单点往返
+    距离 × 优先级权重），其它任务的顺序与代价不变。
+    """
+    if not allocations or not uavs:
+        return allocations
+
+    mask = capability_mask(
+        uavs, tasks,
+        energy_per_meter=energy_per_meter,
+        sigma_ratio=sigma_ratio,
+        payload_margin_ratio=payload_margin_ratio,
+    )
+    uav_idx = {u.id: i for i, u in enumerate(uavs)}
+    task_idx = {t.id: j for j, t in enumerate(tasks)}
+    task_by_id = {t.id: t for t in tasks}
+
+    routes: dict[tuple[str, str], list[TaskAllocation]] = {}
+    for alloc in allocations:
+        key = (alloc.uav_id, alloc.route_id or f"{alloc.uav_id}#0")
+        routes.setdefault(key, []).append(alloc)
+    for items in routes.values():
+        items.sort(key=lambda a: a.route_seq)
+
+    def reassign(key: tuple[str, str], uav: UAV, *, keep_only: TaskAllocation | None = None) -> None:
+        """把一条路线（或其中被分出来的单个任务）改派给另一架机
+
+        ``keep_only`` 不为空时只搬这一个任务，其余留在原路线。
+        """
+        items = routes[key]
+        if keep_only is not None:
+            items.remove(keep_only)
+            moved = [keep_only]
+            if not items:                       # 原路线被搬空，直接删键
+                routes.pop(key, None)
+        else:
+            moved = routes.pop(key)
+        serial = sum(1 for k in routes if k[0] == uav.id)
+        route_id = f"{uav.id}#{serial}"
+        for k, alloc in enumerate(moved):
+            alloc.uav_id = uav.id
+            alloc.route_id = route_id
+            alloc.route_seq = k
+            task = task_by_id.get(alloc.task_id)
+            if task is not None:
+                alloc.estimated_cost = (
+                    2.0 * distance(uav.position, task.position)
+                    * PRIORITY_WEIGHT.get(task.priority.value, 1.0)
+                )
+        routes[(uav.id, route_id)] = moved
+
+    def idle_uavs() -> list[UAV]:
+        used = {key[0] for key in routes}
+        return [u for u in uavs if u.id not in used]
+
+    def feasible_for(uav: UAV, items: list[TaskAllocation]) -> bool:
+        i = uav_idx[uav.id]
+        for alloc in items:
+            j = task_idx.get(alloc.task_id)
+            if j is None or not mask[i, j]:
+                return False
+        return True
+
+    # 阶段一：整条路线改派。cw 会把同一架机的多个点拆成多条单点路线，
+    # 而另一架完全闲置——整条改派不动路线内部的访问顺序，最安全。
+    changed = True
+    while changed:
+        changed = False
+        owners: dict[str, list[tuple[str, str]]] = {}
+        for key in routes:
+            owners.setdefault(key[0], []).append(key)
+        for uav in idle_uavs():
+            target = next(
+                (
+                    key
+                    for owner, keys in owners.items() if len(keys) >= 2
+                    for key in keys
+                    if feasible_for(uav, routes[key])
+                ),
+                None,
+            )
+            if target is not None:
+                reassign(target, uav)
+                changed = True
+                break
+
+    # 阶段二：从"串了 ≥2 个点"的路线里匀一个点给闲置机。
+    for uav in idle_uavs():
+        donor = next(
+            ((key, items) for key, items in routes.items() if len(items) >= 2),
+            None,
+        )
+        if donor is None:
+            break
+        key, items = donor
+        pick = next(
+            (a for a in reversed(items) if feasible_for(uav, [a])),
+            None,
+        )
+        if pick is not None:
+            reassign(key, uav, keep_only=pick)
+
+    # 搬动后顺序要重新编号，否则 route_seq 会出现空洞
+    for items in routes.values():
+        for k, alloc in enumerate(items):
+            alloc.route_seq = k
+    return allocations

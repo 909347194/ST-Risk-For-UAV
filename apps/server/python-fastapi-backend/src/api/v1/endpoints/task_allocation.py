@@ -33,6 +33,7 @@ async def allocate_tasks(req: AllocateRequest) -> AllocateResponse:
             stations=req.stations,
             sigma=req.sigma,
             energy_strategy=req.energy_strategy,
+            require_all_uavs=req.require_all_uavs,
         )
     # 算法不存在、算法参数非法（uav_max_ranges 长度、energy_strategy、sigma 等）
     # — 均为客户端错误，须回传 400 而非 500
