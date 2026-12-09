@@ -16,6 +16,8 @@ export interface UavRow {
   status: string;
   /** 所属基站；null = 使用机队默认基站 */
   base_id: string | null;
+  /** 历史被派次数（allocation_items 统计），用于同档位机之间的轮转 */
+  sortie_count: number;
 }
 
 export interface BaseRow {
@@ -39,14 +41,20 @@ export class ResourceRepo {
   async findCandidateUavs(): Promise<UavRow[]> {
     try {
       const rows = (await pgClient`
-        SELECT id,
-               ST_X(position) AS x,
-               ST_Y(position) AS y,
-               COALESCE(ST_Z(position), 0) AS z,
-               speed, max_payload, battery, status, base_id
-        FROM uavs
-        WHERE status = 'idle'
-        ORDER BY id
+        SELECT u.id,
+               ST_X(u.position) AS x,
+               ST_Y(u.position) AS y,
+               COALESCE(ST_Z(u.position), 0) AS z,
+               u.speed, u.max_payload, u.battery, u.status, u.base_id,
+               COALESCE(a.sortie_count, 0) AS sortie_count
+        FROM uavs u
+        LEFT JOIN (
+          SELECT uav_id, count(*) AS sortie_count
+          FROM allocation_items
+          GROUP BY uav_id
+        ) a ON a.uav_id = u.id
+        WHERE u.status = 'idle'
+        ORDER BY u.id
       `) as unknown as Record<string, unknown>[];
       return rows.map((r) => ({
         id: String(r.id),
@@ -60,6 +68,7 @@ export class ResourceRepo {
         battery: Number(r.battery),
         status: String(r.status),
         base_id: r.base_id === null || r.base_id === undefined ? null : String(r.base_id),
+        sortie_count: Number(r.sortie_count ?? 0),
       }));
     } catch (err) {
       this.logger.warn(`读 uavs 失败，返回空池: ${(err as Error).message}`);

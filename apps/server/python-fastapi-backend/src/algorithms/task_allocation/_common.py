@@ -186,3 +186,51 @@ def capability_reasons(
     if task.time_limit is not None and d / uav.speed > task.time_limit + 1e-9:
         reasons.append(f"超时：往返需 {d / uav.speed:.0f} s > 时限 {task.time_limit:.0f} s")
     return reasons
+
+
+# ── 选机打分：只在可行集内打破"同价"僵局，不改变真实最优 ──────────
+#: 载荷档位权重与使用次数权重（和 = 1）
+SELECTION_PAYLOAD_W = 0.7
+SELECTION_USAGE_W = 0.3
+#: 载荷档位边界：可用载荷 / 任务载荷
+#:  ≤1.3 刚好够用 / ≤2.5 明显富余 / >2.5 大机小用
+PAYLOAD_TIER_1 = 1.3
+PAYLOAD_TIER_2 = 2.5
+
+
+def selection_penalty(
+    uav: UAV,
+    task: Task,
+    *,
+    payload_margin_ratio: float = 0.1,
+    usage: int = 0,
+    max_usage: int = 1,
+) -> float:
+    """一架机执行一个任务的"合适度惩罚"，[0,1]，越小越合适
+
+    单基站下同一任务对每架机的距离相同，匈牙利会退化成"由扫描顺序决定"。
+    这个函数据此换成有业务含义的判据：
+
+    * **载荷档位**：按 ``可用载荷 / 任务载荷`` 分三档，优先"刚好够用"，
+      避免 8 kg 机去送 1 kg 件。电量安全已经由 10% 余量与往返能耗判定兜住，
+      不再二次加权——否则会变成"电池越大越优先"，反而把 1500 Wh 的长航时机
+      浪费在 1 kg 的活上；
+    * **使用次数**：飞得少的优先，避免固定几架被反复派。
+
+    它只应作为**极小的附加项**乘进代价矩阵（见 ``selection_weight``），
+    量级必须远小于最小真实代价差——不同价时不影响最优，同价时才决定胜负。
+    """
+    payload_limit = uav.max_payload * (1.0 - payload_margin_ratio)
+    ratio = payload_limit / max(task.payload_weight, 1e-6)
+    if ratio <= PAYLOAD_TIER_1:
+        payload_tier = 0
+    elif ratio <= PAYLOAD_TIER_2:
+        payload_tier = 1
+    else:
+        payload_tier = 2
+
+    usage_pressure = min(1.0, usage / max(max_usage, 1))
+    return (
+        SELECTION_PAYLOAD_W * (payload_tier / 2.0)
+        + SELECTION_USAGE_W * usage_pressure
+    )

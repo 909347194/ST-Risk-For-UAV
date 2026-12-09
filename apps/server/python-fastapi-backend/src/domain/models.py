@@ -38,6 +38,8 @@ class UAV(BaseModel):
     status: UAVStatus = UAVStatus.IDLE
     #: 所属基站；None = 使用机队默认基站（单基站场景下等价）
     base_id: str | None = None
+    #: 历史执行架次（调用方统计后传入）；用于同档位机之间的轮转，缺省 0
+    sortie_count: int = Field(default=0, ge=0, description="历史架次")
 
 
 class UAVHealthSnapshot(BaseModel):
