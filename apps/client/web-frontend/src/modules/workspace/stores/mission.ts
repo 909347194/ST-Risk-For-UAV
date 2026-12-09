@@ -1312,7 +1312,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     const candidates = pool.length > 0 ? pool : fleet.uavs;
     if (candidates.length === 0) throw new Error('机队里没有可用无人机');
 
-    const cost = (uav: Uav) => {
+    const distanceOf = (uav: Uav) => {
       let total = 0;
       let prev = { x: uav.position.x, y: uav.position.y };
       for (const stop of stops) {
@@ -1320,13 +1320,25 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         prev = { x: stop.x, y: stop.y };
       }
       if (returnHome) total += Math.hypot(prev.x - uav.position.x, prev.y - uav.position.y);
-      return total / Math.max(1, uav.speed || draft.speed);
+      return total;
     };
+    /** 先判「这趟飞得回来吗」，飞不回来的一律排在能飞的后面 */
+    const canReach = (uav: Uav) => {
+      const need = distanceOf(uav) * 0.1 + 0.1 * (uav.battery ?? 0);
+      return need <= (uav.battery ?? 0);
+    };
+    const cost = (uav: Uav) => distanceOf(uav) / Math.max(1, uav.speed || draft.speed);
 
     // 同基站下所有机距离全等，cost 只由速度决定 → 会永远派最快的重载机。
-    // 距离打平时改比载荷档位（避免大机小用），再比 id 保证确定性。
+    // 排序：能飞的 → 航时最短 → 载荷档位（避免大机小用）→ id
     let best = candidates[0];
     for (const uav of candidates.slice(1)) {
+      const fa = canReach(uav);
+      const fb = canReach(best);
+      if (fa !== fb) {
+        if (fa) best = uav;
+        continue;
+      }
       const c = cost(uav);
       const bc = cost(best);
       if (c < bc - 1e-9) {
@@ -1873,6 +1885,14 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     endPlanProgress();
 
     const unassigned = result.unassigned_tasks.length > 0 ? `\n未分配任务：${result.unassigned_tasks.join('、')}` : '';
+    // 后端给了逐条原因（电量不足/载荷余量不足/运力不足），要原样透给用户，
+    // 不能只说"未分配"——用户需要知道是换机、换点还是加机才能解决
+    const reasons = result.unassigned_reasons ?? {};
+    const reasonText = Object.entries(reasons).length > 0
+      ? `\n原因：\n${Object.entries(reasons)
+          .map(([tid, why]) => `  ${tid}：${why.slice(0, 2).join('；')}`)
+          .join('\n')}`
+      : '';
     const algoText = result.algorithm_used === 'locked' ? '按你的指派锁定（不重新分车）' : result.algorithm_used;
     session.pushMessage(
       'assistant',
@@ -1880,6 +1900,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         (planned.length > 0 ? `已生成航线：\n${planned.join('\n')}` : '没有生成任何航线。') +
         (failures.length > 0 ? `\n未规划：\n${failures.join('\n')}` : '') +
         unassigned +
+        reasonText +
         '\n左侧每条都是一整条航线（含返航），点开即可查看。',
       'allocate',
       { allocations: result.allocations.length, unassigned: result.unassigned_tasks.length, algorithm: result.algorithm_used },

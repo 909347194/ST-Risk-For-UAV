@@ -187,23 +187,43 @@ const PAYLOAD_TIER_1 = 1.3;
 const PAYLOAD_TIER_2 = 2.5;
 
 /**
- * 同基站（所有机坐标重合）时的选机：载荷档位 + 历史架次。
+ * 同基站（所有机坐标重合）时的选机：**先看能不能到，再比档位与使用次数**。
  *
- * 为什么不能再用 `pickFleetByCoverage`：它的判据是「覆盖增益」，同坐标下
- * 每架机的增益恒为 0，会退化成按电量/id 挑，永远派 01、02。
+ * 排序三档，前一档分出胜负就不看后面：
+ *   1. 能覆盖的任务点数（多者优先）——远点只有大电池机够得着，必须让它们先进候选池；
+ *   2. 载荷档位（刚好够用优先，避免 8 kg 机送 1 kg 件）；
+ *   3. 历史架次（轮转）与 id（确定性）。
  *
- * 口径与 Python `selection_penalty` 同源：按「可用载荷 / 任务总载荷」分三档
- * 优先刚好够用，再按历史架次轮转。**规则重复是有意的**——Node 只决定
- * 「候选集」，最终指派仍由分配器做；两处边界必须同步改。
+ * 为什么不能只按档位：用户不报载荷时所有机同档，会按 id 选出最小电池的三架，
+ * 结果远点谁都去不了、能去的大电池机反而闲置。
  */
 export function pickFleetByCapability(
   uavs: UavRow[],
-  tasks: Array<{ payload_weight?: number | null }>,
+  tasks: Array<{
+    payload_weight?: number | null;
+    position: { x: number; y: number };
+    time_limit?: number | null;
+  }>,
   size: number,
 ): UavRow[] {
   const limit = Math.max(1, Math.min(size, uavs.length));
   const totalPayload = tasks.reduce((sum, t) => sum + (t.payload_weight ?? 0), 0);
   const maxSortie = Math.max(1, ...uavs.map((u) => u.sortie_count ?? 0));
+
+  /** 与 Python capability_mask 同口径：单任务单独往返是否可行 */
+  const canReach = (uav: UavRow, task: (typeof tasks)[number]): boolean => {
+    const roundTrip = 2 * Math.hypot(
+      task.position.x - uav.position.x,
+      task.position.y - uav.position.y,
+    );
+    if ((task.payload_weight ?? 0) > uav.max_payload * (1 - PAYLOAD_MARGIN)) return false;
+    if (roundTrip * 0.1 + PAYLOAD_MARGIN * uav.battery > uav.battery) return false;
+    if (task.time_limit && roundTrip / Math.max(uav.speed || 10, 1) > task.time_limit) return false;
+    return true;
+  };
+
+  const coverage = (uav: UavRow): number =>
+    tasks.reduce((n, task) => n + (canReach(uav, task) ? 1 : 0), 0);
 
   const score = (uav: UavRow): number => {
     const usable = uav.max_payload * (1 - PAYLOAD_MARGIN);
@@ -213,7 +233,13 @@ export function pickFleetByCapability(
   };
 
   return [...uavs]
-    .sort((a, b) => score(a) - score(b) || a.id.localeCompare(b.id))
+    .sort((a, b) => {
+      const coverageDiff = coverage(b) - coverage(a);
+      if (coverageDiff !== 0) return coverageDiff;       // 能到的点多者优先
+      const scoreDiff = score(a) - score(b);
+      if (Math.abs(scoreDiff) > 1e-9) return scoreDiff;  // 再比档位与使用次数
+      return a.id.localeCompare(b.id);
+    })
     .slice(0, limit);
 }
 
