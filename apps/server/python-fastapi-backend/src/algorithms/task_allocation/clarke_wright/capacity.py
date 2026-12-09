@@ -20,6 +20,8 @@ def feasible(
     uav_idx: int,
     route_list: list[list[int]],
     *,
+    distance_matrix: np.ndarray | None = None,
+    close_loop: bool = True,
     e_matrix=None,
     stations=None,
     station_indices=None,
@@ -27,9 +29,16 @@ def feasible(
     energy_strategy: str = "greedy",
     energy_per_meter: float = 0.1,
 ) -> bool:
-    """每机总量容量检查：全部路线总航程 ≤ max_range 且总载荷 ≤ max_payload"""
+    """每机总量容量检查：全部路线总航程 ≤ max_range 且总载荷 ≤ max_payload
+
+    distance_matrix: **纯距离**矩阵，用于航程判定。``cost_matrix`` 对指向任务的
+        列乘了优先级权重，拿它算航程会把 urgent 任务的距离虚增 3 倍、把可行任务
+        误判为飞不到；缺省回退 cost_matrix 仅为兼容旧调用。
+    close_loop: True 时航程含返程，能量检查的节点序列末尾补回起点（基站）。
+    """
+    dm = distance_matrix if distance_matrix is not None else cost_matrix
     total_distance = sum(
-        sum(route_segment_costs(cost_matrix, n_uav, n_task, uav_idx, route))
+        sum(route_segment_costs(dm, n_uav, n_task, uav_idx, route, close_loop=close_loop))
         for route in route_list
     )
     if total_distance > uav_max_ranges[uav_idx]:
@@ -44,6 +53,8 @@ def feasible(
         uav = uavs[uav_idx]
         for route in route_list:
             seq = [uav_idx] + [n_uav + tid for tid in route]
+            if close_loop and route:
+                seq.append(uav_idx)          # 返程回到基站，否则电量只算单程
             if energy_strategy == "dp":
                 plan = optimal_charging_dp(
                     seq, e_matrix, stations, station_indices,
@@ -67,15 +78,23 @@ def rebalance(
     tasks: list[Task],
     uav_max_ranges: list[float],
     routes: dict[int, list[list[int]]],
+    *,
+    distance_matrix: np.ndarray | None = None,
+    close_loop: bool = True,
 ) -> None:
-    """构造后修复：超容 UAV 路线末尾任务移交给最小代价增量且不超容的目标"""
+    """构造后修复：超容 UAV 路线末尾任务移交给最小代价增量且不超容的目标
+
+    distance_matrix / close_loop 必须与调用方（solver）保持同一口径，
+    否则修复阶段会按另一套航程判定，把本该保留的任务也搬走。
+    """
     last_moved_from: dict[int, int] = {}  # task_idx -> 上次移出的 UAV（禁止移回）
     rounds = 0
     while rounds <= n_task:
         rounds += 1
         any_moved = False
         for uav_idx in range(n_uav):
-            if feasible(cost_matrix, n_uav, n_task, uavs, tasks, uav_max_ranges, uav_idx, routes[uav_idx]):
+            if feasible(cost_matrix, n_uav, n_task, uavs, tasks, uav_max_ranges, uav_idx, routes[uav_idx],
+                        distance_matrix=distance_matrix, close_loop=close_loop):
                 continue
             for route in reversed(routes[uav_idx]):
                 task = route[-1]
@@ -91,7 +110,8 @@ def rebalance(
                     else:
                         candidate = [[task]]
                         inc = cost_matrix[target, n_uav + task]
-                    if not feasible(cost_matrix, n_uav, n_task, uavs, tasks, uav_max_ranges, target, candidate):
+                    if not feasible(cost_matrix, n_uav, n_task, uavs, tasks, uav_max_ranges, target, candidate,
+                                    distance_matrix=distance_matrix, close_loop=close_loop):
                         continue
                     if inc < best_inc:
                         best_inc = inc

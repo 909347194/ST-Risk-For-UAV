@@ -4,16 +4,27 @@ import itertools
 
 from src.domain.models import UAV, Task, TaskAllocation
 from src.utils.utils import distance
+from src.algorithms.task_allocation._common import BIG_COST, capability_mask
 
 PRIORITY_WEIGHT = {"low": 1.0, "medium": 1.5, "high": 2.0, "urgent": 3.0}
 
 
-def _build_cost_matrix(uavs: list[UAV], tasks: list[Task]) -> list[list[float]]:
+def _build_cost_matrix(
+    uavs: list[UAV], tasks: list[Task], round_trip: bool = True
+) -> list[list[float]]:
+    """代价 = 距离 × 优先级权重；round_trip=True 按往返（2d）计
+
+    单基站下每架机到同一任务的距离相同，矩阵列会完全相等——这是真实的，
+    不在这里人为打散；选机差异要靠能力过滤（capability_mask）与后续的
+    使用计数/机型匹配来体现。
+    """
     matrix = []
     for uav in uavs:
         row = []
         for task in tasks:
             d = distance(uav.position, task.position)
+            if round_trip:
+                d *= 2.0
             w = PRIORITY_WEIGHT.get(task.priority, 1.0)
             row.append(d * w)
         matrix.append(row)
@@ -109,12 +120,23 @@ def hungarian_allocate(
     uavs: list[UAV],
     tasks: list[Task],
     cost_matrix: list[list[float]] | None = None,
+    *,
+    capability: bool = True,
+    round_trip: bool = True,
+    energy_per_meter: float = 0.1,
+    sigma_ratio: float = 0.1,
     **kwargs,
 ) -> tuple[list[TaskAllocation], list[str]]:
     """使用匈牙利算法进行任务分配
 
     cost_matrix: 可选外部代价矩阵 (len(uavs) × len(tasks)),缺省自建
-    (距离 × 优先级权重)。统筹器经此注入能力预过滤矩阵,INF 表示不可行。
+    (往返距离 × 优先级权重)。统筹器经此注入能力预过滤矩阵,INF 表示不可行。
+
+    capability: True 时先按 ``capability_mask`` 把不可行配对置 BIG_COST，
+        solve 后丢弃这些配对（任务进 unassigned）。载荷/电量/时限任一不满足
+        即不可行 —— 这是"不派飞不回来或装不下的机"的最后一道闸。
+    round_trip: 代价按往返计。×2 是全局常数，**不改变最优指派**，
+        只让 estimated_cost 反映真实往返距离；真正改变选机的是 capability。
     """
     if cost_matrix is not None:
         if not isinstance(cost_matrix, list) or len(cost_matrix) != len(uavs):
@@ -135,18 +157,37 @@ def hungarian_allocate(
         return [], [t.id for t in tasks]
 
     if cost_matrix is None:
-        cost_matrix = _build_cost_matrix(uavs, tasks)
+        cost_matrix = _build_cost_matrix(uavs, tasks, round_trip=round_trip)
+
+    if capability:
+        mask = capability_mask(
+            uavs, tasks,
+            energy_per_meter=energy_per_meter,
+            sigma_ratio=sigma_ratio,
+        )
+        # 新建矩阵，不改调用方传入的对象
+        cost_matrix = [
+            [BIG_COST if not mask[i][j] else cost_matrix[i][j] for j in range(len(tasks))]
+            for i in range(len(uavs))
+        ]
+
     assignment = _hungarian_solve(cost_matrix)
 
     allocations = []
     assigned_task_indices = set()
     for uav_idx, task_idx in assignment:
         cost = cost_matrix[uav_idx][task_idx]
+        if cost >= BIG_COST:
+            # 不可行配对：匈牙利仍会给出配对，必须在这里丢掉，否则等于
+            # "解出来了却派不出去"，任务会静默消失
+            continue
         allocations.append(
             TaskAllocation(
                 uav_id=uavs[uav_idx].id,
                 task_id=tasks[task_idx].id,
                 estimated_cost=cost,
+                route_id=f"{uavs[uav_idx].id}#0",   # 匈牙利每机最多一个任务
+                route_seq=0,
             )
         )
         assigned_task_indices.add(task_idx)

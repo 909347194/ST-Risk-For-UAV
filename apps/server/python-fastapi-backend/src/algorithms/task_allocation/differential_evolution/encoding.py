@@ -37,10 +37,13 @@ def nearest_neighbor_seq(
     n_task: int,
     uav_id: int,
     task_list: list[int],
+    close_loop: bool = False,
 ) -> tuple[list[int], list[float]]:
     """从 UAV 位置出发按最近邻贪心排定任务顺序
 
     返回 (顺序, 逐段代价) — decode 与 compute_path_costs 共享的行走逻辑。
+    ``close_loop=True`` 时末尾追加"最后一个任务 → 该 UAV 位置"的返程段；
+    返程只影响总代价，不改变访问顺序。
     """
     if not task_list:
         return [], []
@@ -57,6 +60,8 @@ def nearest_neighbor_seq(
         seg.append(float(cost_matrix[current_idx, n_uav + nearest]))
         remaining.remove(nearest)
         current_idx = n_uav + nearest
+    if close_loop:
+        seg.append(float(cost_matrix[current_idx, uav_id]))
     return seq, seg
 
 
@@ -86,10 +91,13 @@ def compute_path_costs(
     n_uav: int,
     n_task: int,
     uav_task_dict: dict[int, list[int]],
+    close_loop: bool = False,
 ) -> dict[int, list[float]]:
-    """计算每架 UAV 任务序列的逐段代价"""
+    """计算每架 UAV 任务序列的逐段代价（close_loop 时末段为返程）"""
     costs: dict[int, list[float]] = {}
     for uav_id, task_list in uav_task_dict.items():
-        _, seg = nearest_neighbor_seq(cost_matrix, n_uav, n_task, uav_id, task_list)
+        _, seg = nearest_neighbor_seq(
+            cost_matrix, n_uav, n_task, uav_id, task_list, close_loop=close_loop
+        )
         costs[uav_id] = seg
     return costs

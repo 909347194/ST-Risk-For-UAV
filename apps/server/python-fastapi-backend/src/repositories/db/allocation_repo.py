@@ -42,7 +42,9 @@ class AllocationRunDbRepository:
             run_id = run.id
             session.add_all([
                 AllocationItemModel(run_id=run_id, uav_id=a.uav_id,
-                                    task_id=a.task_id, estimated_cost=a.estimated_cost)
+                                    task_id=a.task_id, estimated_cost=a.estimated_cost,
+                                    route_id=a.route_id or None,
+                                    route_seq=a.route_seq)
                 for a in allocations
             ])
             await session.commit()

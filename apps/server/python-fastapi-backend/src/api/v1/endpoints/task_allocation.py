@@ -12,6 +12,7 @@ from src.schemas.task_allocation import (
     AllocateResponse,
     AllocationRunDetailResponse,
     AllocationRunListResponse,
+    SortiePlanOut,
     to_recharge_plan_out,
 )
 from src.services import task_allocation as service
@@ -24,7 +25,7 @@ async def allocate_tasks(req: AllocateRequest) -> AllocateResponse:
     """提交任务分配请求"""
     started = time.perf_counter()
     try:
-        allocations, unassigned, plans = service.allocate_with_plans(
+        allocations, unassigned, plans, sorties, reasons = service.allocate_full(
             uavs=req.uavs,
             tasks=req.tasks,
             algorithm=req.algorithm,
@@ -53,7 +54,9 @@ async def allocate_tasks(req: AllocateRequest) -> AllocateResponse:
     return AllocateResponse(
         allocations=allocations,
         unassigned_tasks=unassigned,
+        unassigned_reasons=reasons,
         algorithm_used=req.algorithm,
+        sorties=[SortiePlanOut(**s.model_dump()) for s in sorties],
         recharge_plans=[to_recharge_plan_out(p) for p in plans],
     )
 

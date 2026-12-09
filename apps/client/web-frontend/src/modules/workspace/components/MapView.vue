@@ -626,30 +626,74 @@ function drawDraft() {
   });
 }
 
+/** 簇内取"最需要关注"的状态：维护 > 离线 > 飞行中 > 返航 > 已指派 > 待命 */
+const STATUS_PRIORITY: Record<string, number> = {
+  maintenance: 6,
+  offline: 5,
+  in_flight: 4,
+  returning: 3,
+  assigned: 2,
+  idle: 1,
+};
+
+type FleetUav = (typeof fleet.uavs)[number];
+
+function dominantStatus(list: FleetUav[]): string {
+  return [...list].sort(
+    (a, b) => (STATUS_PRIORITY[b.status] ?? 0) - (STATUS_PRIORITY[a.status] ?? 0),
+  )[0].status;
+}
+
 function drawFleet() {
   const source = fleetSource;
   if (!source) return;
   source.entities.removeAll();
+
+  // 单基站下 10 架机坐标完全重合：逐个画会被压成 1 个图标、标签叠 10 层。
+  // 按坐标分组，>1 架的组聚成一个簇（图标 + 数量），组内状态一致才带状态词。
+  const groups = new Map<string, FleetUav[]>();
   for (const uav of fleet.uavs) {
+    const key = `${uav.position.x.toFixed(1)},${uav.position.y.toFixed(1)}`;
+    const list = groups.get(key);
+    if (list) list.push(uav);
+    else groups.set(key, [uav]);
+  }
+
+  for (const group of groups.values()) {
+    const head = group[0];
     const pos = fleet.frame
-      ? localToLonLat(uav.position.x, uav.position.y, fleet.frame)
+      ? localToLonLat(head.position.x, head.position.y, fleet.frame)
       : null;
     if (!pos) continue;
-    const meta = statusMeta(uav.status);
-    const selected = uav.id === fleet.selectedUavId;
+
+    const isCluster = group.length > 1;
+    const status = isCluster ? dominantStatus(group) : head.status;
+    const meta = statusMeta(status);
+    // 选中那架可能藏在簇里：高亮簇并在标签上点名，让人知道选的是哪一架
+    const selected = group.find((u) => u.id === fleet.selectedUavId);
+    const uniform = group.every((u) => u.status === head.status);
+    const text = isCluster
+      ? selected
+        ? `${selected.id} · ${group.length} 架`
+        : uniform
+          ? `基站 · ${group.length} 架${meta.text}`
+          : `基站 · ${group.length} 架`
+      : selected
+        ? `${head.id} · ${meta.text}`
+        : head.id;
+
     source.entities.add({
-      position: cartesian(pos.lon, pos.lat, Math.max(uav.position.z ?? 0, 2)),
+      position: cartesian(pos.lon, pos.lat, Math.max(head.position.z ?? 0, 2)),
       billboard: {
-        image: uavIcon(uav.status),
-        width: selected ? 30 : 24,
-        height: selected ? 30 : 24,
+        image: uavIcon(status),
+        width: selected ? 30 : isCluster ? 28 : 24,
+        height: selected ? 30 : isCluster ? 28 : 24,
         verticalOrigin: Cesium.VerticalOrigin.CENTER,
         disableDepthTestDistance: Number.POSITIVE_INFINITY,
-        distanceDisplayCondition: new Cesium.DistanceDisplayCondition(0, 9000),
+        distanceDisplayCondition: new Cesium.DistanceDisplayCondition(0, 12000),
       },
       label: {
-        // 密集区标签互相压住：只有拉近到 3500 m 内、或被选中的那架才带文字
-        text: selected ? `${uav.id} · ${meta.text}` : uav.id,
+        text,
         font: selected ? '600 12px system-ui, sans-serif' : '500 11px system-ui, sans-serif',
         show: mode.value === '3d',
         fillColor: Cesium.Color.fromCssColorString('#0f172a'),
@@ -658,9 +702,12 @@ function drawFleet() {
         style: Cesium.LabelStyle.FILL_AND_OUTLINE,
         pixelOffset: new Cesium.Cartesian2(0, 26),
         disableDepthTestDistance: Number.POSITIVE_INFINITY,
-        distanceDisplayCondition: selected
-          ? new Cesium.DistanceDisplayCondition(0, 9000)
-          : new Cesium.DistanceDisplayCondition(0, 3500),
+        // 簇比单架重要：拉远也要看得见数量；单架维持原来的 3500 m 防重叠
+        distanceDisplayCondition: isCluster
+          ? new Cesium.DistanceDisplayCondition(0, 12000)
+          : selected
+            ? new Cesium.DistanceDisplayCondition(0, 9000)
+            : new Cesium.DistanceDisplayCondition(0, 3500),
       },
     });
   }

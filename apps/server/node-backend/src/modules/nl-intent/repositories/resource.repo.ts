@@ -14,6 +14,14 @@ export interface UavRow {
   max_payload: number;
   battery: number;
   status: string;
+  /** 所属基站；null = 使用机队默认基站 */
+  base_id: string | null;
+}
+
+export interface BaseRow {
+  id: string;
+  name: string;
+  position: { x: number; y: number; z: number };
 }
 
 export interface StationRow {
@@ -35,7 +43,7 @@ export class ResourceRepo {
                ST_X(position) AS x,
                ST_Y(position) AS y,
                COALESCE(ST_Z(position), 0) AS z,
-               speed, max_payload, battery, status
+               speed, max_payload, battery, status, base_id
         FROM uavs
         WHERE status = 'idle'
         ORDER BY id
@@ -51,9 +59,33 @@ export class ResourceRepo {
         max_payload: Number(r.max_payload),
         battery: Number(r.battery),
         status: String(r.status),
+        base_id: r.base_id === null || r.base_id === undefined ? null : String(r.base_id),
       }));
     } catch (err) {
       this.logger.warn(`读 uavs 失败，返回空池: ${(err as Error).message}`);
+      return [];
+    }
+  }
+
+  /** 基站列表（单基站场景下通常 1 条）；表未建时返回空数组，不抛错 */
+  async findBases(): Promise<BaseRow[]> {
+    try {
+      const rows = (await pgClient`
+        SELECT id,
+               name,
+               ST_X(position) AS x,
+               ST_Y(position) AS y,
+               COALESCE(ST_Z(position), 0) AS z
+        FROM bases
+        ORDER BY id
+      `) as unknown as Record<string, unknown>[];
+      return rows.map((r) => ({
+        id: String(r.id),
+        name: String(r.name),
+        position: { x: Number(r.x), y: Number(r.y), z: Number(r.z ?? 0) },
+      }));
+    } catch (err) {
+      this.logger.warn(`读 bases 失败，返回空: ${(err as Error).message}`);
       return [];
     }
   }

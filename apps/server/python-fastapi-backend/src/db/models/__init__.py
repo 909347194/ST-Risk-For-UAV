@@ -19,8 +19,10 @@ from src.db.models.airspace import (
     AirspaceCircleModel,
 )
 from src.db.models.poi import PoiModel
+from src.db.models.base_station import BaseStationModel
 
 __all__ = [
+    "BaseStationModel",
     "UAVModel",
     "TaskModel",
     "FlightLogModel",

@@ -92,7 +92,8 @@ def test_de_decode_nearest_neighbor():
 def test_de_compute_path_costs():
     uavs = [_de_uav(0, 0, "uav-0")]
     tasks = [_de_task(10, 0, "task-0"), _de_task(30, 0, "task-1")]
-    solver = DiscreteDESolver(uavs, tasks, seed=0)
+    # 开环口径对照：闭环会多一段返程，闭环行为见 test_de_close_loop.py
+    solver = DiscreteDESolver(uavs, tasks, seed=0, close_loop=False)
     costs = solver.compute_path_costs({0: [0, 1]})
     assert costs[0] == pytest.approx([10.0, 20.0])
 
@@ -150,7 +151,7 @@ def test_de_crossover_preserves_fractional_genes():
 def test_de_evaluate_constrained_no_violation():
     uav = _de_uav(0, 0, "uav-0", battery=1000.0, speed=10.0)  # 默认航程 = 1000/0.1 = 10000
     task = _de_task(10, 0, "task-0")  # 无 time_limit
-    solver = DiscreteDESolver([uav], [task], seed=0)
+    solver = DiscreteDESolver([uav], [task], seed=0, close_loop=False)  # 开环对照
     fitness = solver.evaluate_constrained([0])
     # path_cost=10, flight_time=1.0, 违反量=0（单机 var=0）
     assert fitness == pytest.approx(10.0 + 0.5 * 1.0)  # 10.5
@@ -159,7 +160,7 @@ def test_de_evaluate_constrained_no_violation():
 def test_de_evaluate_range_violation():
     uav = _de_uav(0, 0, "uav-0", battery=1000.0, speed=10.0)
     task = _de_task(10, 0, "task-0")
-    solver = DiscreteDESolver([uav], [task], uav_max_ranges=[5.0], seed=0)
+    solver = DiscreteDESolver([uav], [task], uav_max_ranges=[5.0], seed=0, close_loop=False)
     fitness = solver.evaluate_constrained([0])
     # 违反量 = (10-5)/5 = 1.0
     assert fitness == pytest.approx(10.0 + 0.5 + 500.0 * 1.0)  # 510.5
@@ -168,7 +169,7 @@ def test_de_evaluate_range_violation():
 def test_de_evaluate_deadline_violation():
     uav = _de_uav(0, 0, "uav-0", battery=1000.0, speed=10.0)
     task = _de_task(10, 0, "task-0", time_limit=0.5)
-    solver = DiscreteDESolver([uav], [task], seed=0)
+    solver = DiscreteDESolver([uav], [task], seed=0, close_loop=False)  # 开环对照
     fitness = solver.evaluate_constrained([0])
     # flight_time=1.0 > 0.5 → 违反量 0.5
     assert fitness == pytest.approx(10.0 + 0.5 + 500.0 * 0.5)  # 260.5
@@ -436,7 +437,9 @@ def test_cw_rebalance_range():
     # 两任务都最近 uav-0（30<70、45<55）；uav-0 航程 40：
     # 合并 [0,1] 总航程 45 > 40 被拒；修复把 t1（单点 45 > 40 也超）移交给
     # 代价增量最小的 uav-1（55）而非 uav-2（≈110）
-    solver = ClarkeWrightSolver(uavs, tasks, uav_max_ranges=[40.0, 1000.0, 1000.0])
+    # 开环口径对照：闭环后往返翻倍，uav-0（航程 40）连单点 30 m 都回不来，
+    # 两个任务都会移交。闭环行为见 test_cw_close_loop.py
+    solver = ClarkeWrightSolver(uavs, tasks, uav_max_ranges=[40.0, 1000.0, 1000.0], close_loop=False)
     routes = solver.solve()
     flat0 = [t for route in routes[0] for t in route]
     flat1 = [t for route in routes[1] for t in route]
@@ -508,7 +511,8 @@ def test_cw_with_stations_merges_and_charges():
     t0 = Task(id="task-0", position=Position(x=400, y=0, z=0), payload_weight=1.0, priority="low")
     t1 = Task(id="task-1", position=Position(x=1000, y=0, z=0), payload_weight=1.0, priority="low")
     allocations, unassigned, plans = clarke_wright_allocate(
-        [uav], [t0, t1], stations=[_cw_station(450, 0)], sigma=10.0
+        [uav], [t0, t1], stations=[_cw_station(450, 0)], sigma=10.0,
+        close_loop=False,   # 开环口径对照：B=100 跑不完 T1(400)→T2(1000)→回程 2000 m
     )
     assert unassigned == []
     assert len(allocations) == 2
@@ -633,7 +637,7 @@ def test_de_fitness_with_energy_uses_real_time():
     uavs = [_de_uav(0, 0, "uav-0", battery=100.0)]
     tasks = [_de_task(10, 0, "task-0")]
     stations = [ChargingStation(id="S", position=Position(x=50, y=0, z=0), power=700.0)]
-    solver = DiscreteDESolver(uavs, tasks, stations=stations, sigma=10.0, seed=0)
+    solver = DiscreteDESolver(uavs, tasks, stations=stations, sigma=10.0, seed=0, close_loop=False)
     f = solver.evaluate_constrained([0])
     assert f == pytest.approx(1.5)
 
@@ -653,7 +657,7 @@ def test_de_fitness_energy_with_charging_stop():
                 max_payload=5.0, battery=15.0)]
     tasks = [_de_task(100, 0, "task-0")]
     stations = [ChargingStation(id="S", position=Position(x=50, y=0, z=0), power=700.0)]
-    solver = DiscreteDESolver(uavs, tasks, stations=stations, sigma=10.0, seed=0)
+    solver = DiscreteDESolver(uavs, tasks, stations=stations, sigma=10.0, seed=0, close_loop=False)
     f = solver.evaluate_constrained([0])
     assert f == pytest.approx(53.57142857142857)
 
@@ -665,7 +669,7 @@ def test_de_fitness_energy_deadline_uses_real_arrival_time():
                 max_payload=5.0, battery=15.0)]
     tasks = [_de_task(100, 0, "task-0", time_limit=30.0)]
     stations = [ChargingStation(id="S", position=Position(x=50, y=0, z=0), power=700.0)]
-    solver = DiscreteDESolver(uavs, tasks, stations=stations, sigma=10.0, seed=0)
+    solver = DiscreteDESolver(uavs, tasks, stations=stations, sigma=10.0, seed=0, close_loop=False)
     f = solver.evaluate_constrained([0])
     assert f == pytest.approx(303.5714285714286)
 
@@ -693,7 +697,7 @@ def test_service_params_sigma_flows_through():
     task = _de_task(1000, 0, "task-0")
     allocations, unassigned, plans = allocate_with_plans(
         [uav], [task], algorithm="cw",
-        params={"sigma": 20.0},
+        params={"sigma": 20.0, "close_loop": False},   # 开环对照：B=115 跑不完往返 2000 m
         stations=[ChargingStation(id="S", position=Position(x=500, y=0, z=0), power=700.0)],
     )
     assert unassigned == [] and len(allocations) == 1

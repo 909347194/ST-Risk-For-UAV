@@ -6,6 +6,7 @@ from src.domain.models import UAV, Task, TaskAllocation
 from src.algorithms.task_allocation._common import (
     build_cost_matrix,
     derive_uav_ranges,
+    build_distance_matrix,
     build_energy_matrix,
 )
 from src.algorithms.task_allocation.energy import (
@@ -35,6 +36,7 @@ class ClarkeWrightSolver:
         stations: list | None = None,
         sigma: float | None = None,
         energy_strategy: str = "greedy",
+        close_loop: bool = True,
     ):
         if energy_strategy not in ("greedy", "dp", "none"):
             raise ValueError(
@@ -50,10 +52,15 @@ class ClarkeWrightSolver:
         self.stations = stations or []
         self.sigma = sigma
         self.energy_strategy = energy_strategy
+        # True = 路线必须飞回起点（基站）；False 仅供对照旧的开环口径与回归测试
+        self.close_loop = close_loop
         self._energy_enabled = bool(self.stations) and energy_strategy != "none"
         if self._energy_enabled and energy_per_meter <= 0:
             raise ValueError(f"energy_per_meter 必须 > 0，当前: {energy_per_meter}")
         self.uav_max_ranges = derive_uav_ranges(uavs, uav_max_ranges, energy_per_meter)
+        # 航程/能量判定必须用**纯距离**：cost_matrix 对指向任务的列乘了优先级权重，
+        # 拿它算航程会把 urgent 任务虚增 3 倍，把本来能飞的判成飞不到
+        self.dist_matrix = build_distance_matrix(uavs, tasks, self.stations)
         if self._energy_enabled:
             self.e_matrix = build_energy_matrix(uavs, tasks, self.stations, energy_per_meter)
             self.station_indices = [self.N_uav + self.N_task + k for k in range(len(self.stations))]
@@ -85,6 +92,8 @@ class ClarkeWrightSolver:
             self.uav_max_ranges,
             uav_idx,
             route_list,
+            distance_matrix=self.dist_matrix,
+            close_loop=self.close_loop,
             e_matrix=self.e_matrix,
             stations=self.stations,
             station_indices=self.station_indices,
@@ -148,6 +157,8 @@ class ClarkeWrightSolver:
     def _plan_for(self, uav_idx: int, route: list[int]) -> RechargePlan | None:
         """给定路线生成补给计划;energy 关闭时不会调用"""
         seq = [uav_idx] + [self.N_uav + tid for tid in route]
+        if self.close_loop and route:
+            seq.append(uav_idx)              # 返程回基站，否则补给计划只算单程
         uav = self.uavs[uav_idx]
         if self.energy_strategy == "dp":
             plan = optimal_charging_dp(
@@ -166,6 +177,8 @@ class ClarkeWrightSolver:
     def _infeasible_plan(self, uav_idx: int, route: list[int]) -> RechargePlan:
         """插站失败且无处移交:标记不可行的占位计划(飞行代价仍给出)"""
         seq = [uav_idx] + [self.N_uav + tid for tid in route]
+        if self.close_loop and route:
+            seq.append(uav_idx)              # 占位计划也要如实计入返程能耗
         uav = self.uavs[uav_idx]
         arrival_times = [0.0]
         total_energy = 0.0
@@ -185,6 +198,8 @@ class ClarkeWrightSolver:
         used = 0.0
         for route in routes[uav_idx]:
             seq = [uav_idx] + [self.N_uav + tid for tid in route]
+            if self.close_loop and route:
+                seq.append(uav_idx)          # 余量估算含返程，否则会高估可用电量
             used += sum(float(self.e_matrix[p, q]) for p, q in zip(seq, seq[1:]))
         return self.uavs[uav_idx].battery - used
 
@@ -207,6 +222,7 @@ class ClarkeWrightSolver:
                         if self._plan_for(target, [task]) is not None and capacity.feasible(
                             self.cost_matrix, self.N_uav, self.N_task, self.uavs, self.tasks,
                             self.uav_max_ranges, target, routes[target] + [[task]],
+                            distance_matrix=self.dist_matrix, close_loop=self.close_loop,
                         ):
                             routes[uav_idx].remove(route)
                             route.pop()
@@ -249,6 +265,8 @@ class ClarkeWrightSolver:
             self.tasks,
             self.uav_max_ranges,
             routes,
+            distance_matrix=self.dist_matrix,
+            close_loop=self.close_loop,
         )
 
     # ———— 转为 DE 个体编码 ————
@@ -266,6 +284,7 @@ def clarke_wright_allocate(
     stations: list | None = None,
     sigma: float | None = None,
     energy_strategy: str = "greedy",
+    close_loop: bool = True,
     **kwargs,
 ) -> tuple[list[TaskAllocation], list[str], list[RechargePlan]]:
     """Clarke-Wright 任务分配 — 与 hungarian/auction/de 同签名
@@ -285,6 +304,7 @@ def clarke_wright_allocate(
         stations=stations,
         sigma=sigma,
         energy_strategy=energy_strategy,
+        close_loop=close_loop,
     )
     routes = solver.solve()
     plans = solver.build_recharge_plans(routes)  # 能量修复会就地改写 routes, 先取 plans
@@ -292,14 +312,17 @@ def clarke_wright_allocate(
     allocations: list[TaskAllocation] = []
     for uav_idx in range(len(uavs)):
         uav = uavs[uav_idx]
-        for route in routes[uav_idx]:
+        for route_idx, route in enumerate(routes[uav_idx]):
             seg_costs = solver.route_segment_costs(uav_idx, route)
+            route_id = f"{uav.id}#{route_idx}"
             for k, tid in enumerate(route):
                 allocations.append(
                     TaskAllocation(
                         uav_id=uav.id,
                         task_id=tasks[tid].id,
                         estimated_cost=seg_costs[k],
+                        route_id=route_id,
+                        route_seq=k,
                     )
                 )
     return allocations, [], plans
