@@ -386,7 +386,16 @@ export class NlIntentService {
     // 旧行为把库里所有 idle 机都塞给分配器，CW 就按 4 架分车。现在：
     //   ① 机数取点名值，request.uavs 只留 N 架（离各自任务最近的那几架）；
     //   ② 每个点带 craft 号时按架分组锁定 uav → 任务，不再交给分车算法。
-    const mentioned = normalizeCount(args.uav_count) ?? uavCountInText(instruction);
+    // 架数**以原文为准**，模型输出兜底：模型常常按自己分的组数回填 uav_count，
+    // 用户说「派三架」而模型只分 2 组时会返回 2，把用户明确说的架数盖掉。
+    const textCount = uavCountInText(instruction);
+    const llmCount = normalizeCount(args.uav_count);
+    const mentioned = textCount ?? llmCount;
+    if (textCount !== null && llmCount !== null && textCount !== llmCount) {
+      warnings.push(
+        `原文是 ${textCount} 架，模型按 ${llmCount} 架分组 —— 以原文 ${textCount} 架为准`,
+      );
+    }
 
     // 模型没填 craft 时，用「第 N 架 / 另一架 / 剩下的」这类标记按地名位置兜底分组
     let craftOf = tasks.map((t) => t.craft);
