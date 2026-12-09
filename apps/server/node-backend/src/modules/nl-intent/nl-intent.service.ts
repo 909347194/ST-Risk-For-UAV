@@ -421,6 +421,18 @@ export class NlIntentService {
       }
       fleetSize = uavs.length;
     }
+    // 用户点名 3 架、模型却只分出 2 组时不能静默按 2 架执行：
+    // 分组数少于点名数说明「谁归哪架」根本没落实，应退回分配器按 fleetSize 分车。
+    const groupingShort =
+      allGrouped && mentioned !== null && mentioned > 1 && grouped.size < mentioned;
+    if (groupingShort) {
+      warnings.push(
+        `你说 ${mentioned} 架，但只识别出 ${grouped.size} 架的分工 —— 已按 ${fleetSize} 架交给分配器分车；` +
+          '要锁定到具体某架请说「第 1 架去 A、第 2 架去 B」',
+      );
+    }
+    const useGrouping = allGrouped && !groupingShort;
+
     if (mentioned !== null && mentioned < uavs.length) {
       warnings.push(
         `按你点名的 ${mentioned} 架执行：库中 ${uavs.length} 架 idle，其余 ${uavs.length - mentioned} 架不参与本次任务`,
@@ -460,7 +472,7 @@ export class NlIntentService {
       );
 
     // 没分组：按「就近覆盖」挑 N 架（每架负责离它最近的点），不再取离重心最近的几架
-    const { picked, byCraft } = allGrouped
+    const { picked, byCraft } = useGrouping
       ? pickFleet(uavs, fleetSize, slots, anchorOf(located))
       : {
           picked: sameSpot
@@ -475,7 +487,7 @@ export class NlIntentService {
 
     const crafts: CraftAssignment[] = [];
     const usedUavIds = new Set<string>();
-    if (allGrouped) {
+    if (useGrouping) {
       for (const [craft, idxs] of [...grouped.entries()].sort((a, b) => a[0] - b[0])) {
         // 架号 → 机：优先用挑好的那架；机不够时再找一架还没被占的，绝不把两架的任务塞给同一架
         let uav = byCraft.get(craft);
@@ -505,7 +517,7 @@ export class NlIntentService {
     }
     // 只有「每个点都落到了某一架」才算锁定成功，否则退回分配器（不能让任务凭空消失）
     const assignedCount = crafts.reduce((n, c) => n + c.tasks.length, 0);
-    const preciseAssignment = allGrouped && assignedCount === tasks.length;
+    const preciseAssignment = useGrouping && assignedCount === tasks.length;
     if (!preciseAssignment) crafts.length = 0;
 
     // 单机巡回（兼容旧字段）：只派 1 架且多点
