@@ -102,7 +102,7 @@ const GOAL_COLOR = Cesium.Color.fromCssColorString('#ef4444');
 const ROUTE_COLOR = Cesium.Color.fromCssColorString('#0369a1');
 const REGION_COLOR = Cesium.Color.fromCssColorString('#2563eb');
 /** 返航段用紫色虚线，和去程明确区分 */
-const RETURN_COLOR = Cesium.Color.fromCssColorString('#7c3aed');
+const RETURN_COLOR = Cesium.Color.fromCssColorString('#f59e0b');
 const STOP_COLOR = Cesium.Color.fromCssColorString('#f59e0b');
 const STOP_TEXT_COLOR = Cesium.Color.fromCssColorString('#92400e');
 /** 补点弹框预览用天蓝，和起点绿、终点红、停靠橙都不撞 */
@@ -521,22 +521,18 @@ function drawMissionRoute(source: Cesium.CustomDataSource, route: MissionRoute) 
     if (points.length < 2) continue;
 
     if (leg.kind === 'return') {
+      // 返程与去程共用同一条走廊（实测对应点偏差中位 0.5 m、最大 2.2 m），
+      // 两条线在视觉上几乎完全重合。原来给返程套了 6 px 白描边，
+      // 反而把去程芯线盖成一条浅色带，看起来像"只有一条线"。
+      // 这里去掉白描边，改用高对比的橙色虚线叠在去程之上。
       source.entities.add({
         polyline: {
           positions: points,
-          width: 6,
-          arcType: Cesium.ArcType.NONE,
-          material: Cesium.Color.WHITE.withAlpha(0.8),
-        },
-      });
-      source.entities.add({
-        polyline: {
-          positions: points,
-          width: 3.2,
+          width: 3.6,
           arcType: Cesium.ArcType.NONE,
           material: new Cesium.PolylineDashMaterialProperty({
             color: RETURN_COLOR,
-            dashLength: 16,
+            dashLength: 20,
           }),
         },
       });

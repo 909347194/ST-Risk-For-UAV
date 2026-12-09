@@ -148,6 +148,62 @@ export const useMissionStore = defineStore('workspace-mission', () => {
   const picking = ref<PickTarget>(null);
   const busy = ref<'' | 'plan' | 'parse' | 'allocate' | 'adapt' | 'risk' | 'monitor'>('');
   const chatBusy = ref(false);
+
+  /** 逐条规划的进度：多机派单时每条航线一个任务 */
+  interface PlanJob {
+    label: string;
+    status: 'pending' | 'running' | 'done' | 'failed';
+    startedAt: number;
+    elapsedMs: number;
+    estimatedMs: number;
+  }
+  const planProgress = ref<{ items: PlanJob[]; startedAt: number } | null>(null);
+
+  /** 规划耗时的粗略预估（含往返）
+   *
+   * 实测：1.6 km≈1 s、4 km≈9 s、7.4 km≈50 s，单段耗时随距离超线性增长。
+   * 这里只求"大致量级"，用于给用户一个等待预期，不参与任何决策。
+   */
+  function estimatePlanMs(distanceM: number): number {
+    const km = Math.max(distanceM, 200) / 1000;
+    const oneWaySec = Math.min(180, Math.max(2, Math.pow(km / 1.6, 2.2)));
+    return oneWaySec * 2 * 1000;   // 去 + 返
+  }
+
+  function beginPlanProgress(items: Array<{ label: string; distanceM: number }>): void {
+    planProgress.value = {
+      items: items.map((it) => ({
+        label: it.label,
+        status: 'pending',
+        startedAt: 0,
+        elapsedMs: 0,
+        estimatedMs: estimatePlanMs(it.distanceM),
+      })),
+      startedAt: Date.now(),
+    };
+  }
+
+  function markPlanRunning(index: number): void {
+    const job = planProgress.value?.items[index];
+    if (!job) return;
+    job.status = 'running';
+    job.startedAt = Date.now();
+  }
+
+  function markPlanDone(index: number, ok = true): void {
+    const job = planProgress.value?.items[index];
+    if (!job) return;
+    job.status = ok ? 'done' : 'failed';
+    job.elapsedMs = job.startedAt ? Date.now() - job.startedAt : 0;
+  }
+
+  /** 留一会儿完成态再收起，避免"闪一下就没了" */
+  function endPlanProgress(delayMs = 2500): void {
+    if (!planProgress.value) return;
+    window.setTimeout(() => {
+      planProgress.value = null;
+    }, delayMs);
+  }
   const lastAction = ref<LastAction | null>(null);
   const routeVersion = ref(0);
   const focus = ref<{ lon: number; lat: number; alt: number; ts: number } | null>(null);
@@ -751,6 +807,9 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     const speed = fleet.uavs.find((u) => u.id === uavId)?.speed ?? draft.speed;
     const guard = spaceGuard();
     busy.value = 'plan';
+    // 单条规划也可能跑几十秒：至少让用户看到"等了多久、还差多少"
+    const approxM = Math.hypot((goal.lon - start.lon) * 96000, (goal.lat - start.lat) * 111000) * 2;
+    beginPlanProgress([{ label: `${uavId} → ${draft.taskId || '航线'}`, distanceM: approxM }]);
     try {
       const result = await nodeApi.plan({
         modelId: fleet.modelId,
@@ -763,7 +822,10 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         searchMargin: draft.searchMargin,
         algorithm: draft.algorithm,
         speed,
-      });
+      }).then(
+        (r) => { markPlanDone(0, true); return r; },
+        (err) => { markPlanDone(0, false); throw err; },
+      );
 
       const detail = `${fmtDistance(result.plan.totalDistance)} · ${fmtDuration(result.plan.estimatedTime)} · ${result.plan.waypointCount} 航点`;
 
@@ -825,6 +887,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       await session.log({ action: '航线规划', status: 'fail', detail: message }, guard.id);
       throw new Error(message);
     } finally {
+      endPlanProgress();
       if (guard.isCurrent()) busy.value = '';
     }
   }
@@ -870,6 +933,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       await session.log({ action: '任务分配', status: 'fail', detail: message }, guard.id);
       throw new Error(message);
     } finally {
+      endPlanProgress();
       if (guard.isCurrent()) busy.value = '';
     }
   }
@@ -909,6 +973,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       await session.log({ action: '适配评估', status: 'fail', detail: message }, guard.id);
       throw new Error(message);
     } finally {
+      endPlanProgress();
       if (guard.isCurrent()) busy.value = '';
     }
   }
@@ -943,6 +1008,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       await session.log({ action: '风险评估', status: 'fail', detail: message }, guard.id);
       throw new Error(message);
     } finally {
+      endPlanProgress();
       if (guard.isCurrent()) busy.value = '';
     }
   }
@@ -1412,6 +1478,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       await session.log({ action: '航线规划', status: 'fail', detail: message }, guard.id);
       throw new Error(message);
     } finally {
+      endPlanProgress();
       if (guard.isCurrent()) busy.value = '';
     }
   }
@@ -1435,13 +1502,39 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     busy.value = 'plan';
     const created: MissionTask[] = [];
     const lines: string[] = [];
+
+    // 逐条规划进度：先按几何距离预估每条耗时（含返航），循环里实时更新
+    beginPlanProgress(
+      crafts.map((craft) => {
+        const items = craft.tasks
+          .map((t) => byTaskId.get(t.id))
+          .filter((v): v is { task: ParsedTask; lon: number; lat: number } => Boolean(v));
+        const assigneeId = craft.uavId || fleet.selectedUavId || fleet.uavs[0]?.id || 'uav-01';
+        const home = fleet.uavs.find((u) => u.id === assigneeId)?.position ?? { x: 0, y: 0 };
+        let distance = 0;
+        let prev = { x: home.x, y: home.y };
+        for (const it of items) {
+          distance += Math.hypot(it.task.position.x - prev.x, it.task.position.y - prev.y);
+          prev = it.task.position;
+        }
+        if (craft.returnHome !== false && items.length > 0) {
+          distance += Math.hypot(prev.x - home.x, prev.y - home.y);
+        }
+        const head = items[0]?.task.place || items[0]?.task.name || '任务点';
+        return {
+          label: `${assigneeId} → ${head}${items.length > 1 ? ` 等 ${items.length} 点` : ''}`,
+          distanceM: distance,
+        };
+      }),
+    );
     const boxes: Array<{ lon: number; lat: number }> = [];
     let sumDistance = 0;
     let sumDuration = 0;
     let sumWaypoints = 0;
 
     try {
-      for (const craft of crafts) {
+      for (let ci = 0; ci < crafts.length; ci += 1) {
+        const craft = crafts[ci];
         const items = craft.tasks
           .map((t) => byTaskId.get(t.id))
           .filter((v): v is { task: ParsedTask; lon: number; lat: number } => Boolean(v));
@@ -1461,6 +1554,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         const start = uavLonLat(assigneeId) ?? preferredStartLonLat() ?? { ...DEFAULT_START };
         const returnHome = craft.returnHome !== false;
 
+        markPlanRunning(ci);
         const result = await nodeApi.planRoute({
           modelId: fleet.modelId,
           uavId: assigneeId,
@@ -1472,7 +1566,10 @@ export const useMissionStore = defineStore('workspace-mission', () => {
           searchMargin: draft.searchMargin,
           algorithm: draft.algorithm,
           speed: fleet.uavs.find((u) => u.id === assigneeId)?.speed || draft.speed,
-        });
+        }).then(
+          (r) => { markPlanDone(ci, true); return r; },
+          (err) => { markPlanDone(ci, false); throw err; },
+        );
 
         const route = toMissionRoute(result, stops);
 
@@ -1580,6 +1677,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       await session.log({ action: '航线规划', status: 'fail', detail: message }, guard.id);
       throw new Error(message);
     } finally {
+      endPlanProgress();
       if (guard.isCurrent()) busy.value = '';
     }
   }
@@ -1752,6 +1850,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     // 新对话连消息都发不出去（sendInstruction 里 chatBusy 会直接 return）
     busy.value = '';
     chatBusy.value = false;
+    planProgress.value = null;
   }
 
   // 任何来源把 picking 清空（Esc / 点取消 / 选完点）都要让弹框退出「等选点」状态
@@ -1775,6 +1874,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     picking,
     busy,
     chatBusy,
+    planProgress,
     lastAction,
     routeVersion,
     focus,

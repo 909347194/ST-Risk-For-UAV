@@ -14,7 +14,9 @@ import type {
   PlanRouteResult,
 } from '../types';
 
-const http = createHttpClient('/api/v1', 60000);
+// 规划是同步重计算：8 km 航段单程 ~30 s，往返翻倍；给足 5 分钟，
+// 宁可在界面上显示进度等，也不要因为排程长直接判失败
+const http = createHttpClient('/api/v1', 300000);
 
 export interface PlanParams {
   modelId: string;

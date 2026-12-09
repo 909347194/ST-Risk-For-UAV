@@ -55,6 +55,29 @@
           <div class="msg-time mono">{{ fmtTime(msg.ts) }}</div>
         </div>
 
+        <!-- 逐条规划进度：长航段单条要几十秒，只显示「规划中」用户会以为卡死 -->
+        <div v-if="mission.planProgress" class="plan-progress">
+          <div class="pp-head">
+            <span class="pp-title">规划中 {{ planDone }}/{{ planJobs.length }}</span>
+            <span class="pp-meta mono">
+              已等 {{ fmtElapsed(planElapsed) }}
+              <template v-if="planRemain > 1000"> · 预计还需 ~{{ fmtElapsed(planRemain) }}</template>
+            </span>
+          </div>
+          <div class="pp-bar"><div class="pp-fill" :style="{ width: planPct + '%' }"></div></div>
+          <div class="pp-list">
+            <div v-for="(job, i) in planJobs" :key="i" class="pp-item" :class="job.status">
+              <span class="pp-dot"></span>
+              <span class="pp-label" :title="job.label">{{ job.label }}</span>
+              <span class="pp-state mono">
+                {{ job.status === 'running' ? fmtElapsed(now - job.startedAt)
+                  : job.status === 'done' ? fmtElapsed(job.elapsedMs)
+                  : job.status === 'failed' ? '失败' : '等待' }}
+              </span>
+            </div>
+          </div>
+        </div>
+
         <div v-if="mission.chatBusy" class="msg assistant">
           <div class="bubble typing"><span></span><span></span><span></span></div>
         </div>
@@ -203,7 +226,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import { useSessionStore } from '../stores/session';
 import { useFleetStore } from '../stores/fleet';
 import { useMissionStore } from '../stores/mission';
@@ -225,6 +248,56 @@ const ui = useUiStore();
 
 const input = ref('');
 const scrollRef = ref<HTMLElement | null>(null);
+
+// ── 逐条规划进度 ──────────────────────────────────────────
+// 长航段单条要几十秒，界面上必须能看到"第几条、等了多久、还差多少"
+const now = ref(Date.now());
+let ppTicker: number | null = null;
+watch(
+  () => mission.planProgress,
+  (progress) => {
+    if (progress && ppTicker === null) {
+      now.value = Date.now();
+      ppTicker = window.setInterval(() => {
+        now.value = Date.now();
+      }, 250);
+    } else if (!progress && ppTicker !== null) {
+      window.clearInterval(ppTicker);
+      ppTicker = null;
+    }
+  },
+  { immediate: true },
+);
+onUnmounted(() => {
+  if (ppTicker !== null) window.clearInterval(ppTicker);
+});
+
+const planJobs = computed(() => mission.planProgress?.items ?? []);
+const planDone = computed(
+  () => planJobs.value.filter((j) => j.status === 'done' || j.status === 'failed').length,
+);
+const planPct = computed(() =>
+  planJobs.value.length ? Math.round((planDone.value / planJobs.value.length) * 100) : 0,
+);
+const planElapsed = computed(() =>
+  mission.planProgress ? now.value - mission.planProgress.startedAt : 0,
+);
+const planRemain = computed(() => {
+  const progress = mission.planProgress;
+  if (!progress) return 0;
+  const running = progress.items.find((j) => j.status === 'running');
+  const pending = progress.items
+    .filter((j) => j.status === 'pending')
+    .reduce((sum, j) => sum + j.estimatedMs, 0);
+  const current = running ? Math.max(0, running.estimatedMs - (now.value - running.startedAt)) : 0;
+  return current + pending;
+});
+
+function fmtElapsed(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  if (total < 60) return `${total} 秒`;
+  return `${Math.floor(total / 60)} 分 ${String(total % 60).padStart(2, '0')} 秒`;
+}
 
 const tabs: Array<{ key: PanelTab; label: string }> = [
   { key: 'chat', label: '对话' },
@@ -588,6 +661,81 @@ function sendExample(text: string) {
 .chat {
   background: var(--panel);
 }
+/* 逐条规划进度 */
+.plan-progress {
+  margin: var(--sp-2) 0;
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--panel);
+}
+.pp-head {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.pp-title {
+  font-weight: 600;
+  color: var(--text);
+}
+.pp-meta {
+  color: var(--muted);
+  white-space: nowrap;
+}
+.pp-bar {
+  height: 4px;
+  margin: var(--sp-2) 0;
+  background: var(--panel-sunken);
+  border-radius: var(--r-full);
+  overflow: hidden;
+}
+.pp-fill {
+  height: 100%;
+  background: var(--brand);
+  transition: width 0.25s ease;
+}
+.pp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.pp-item {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.pp-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--line-strong);
+  flex: none;
+}
+.pp-item.running .pp-dot {
+  background: var(--brand);
+}
+.pp-item.done .pp-dot {
+  background: var(--ok);
+}
+.pp-item.failed .pp-dot {
+  background: var(--danger);
+}
+.pp-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pp-state {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
 .messages {
   flex: 1;
   padding: var(--sp-3) 14px;

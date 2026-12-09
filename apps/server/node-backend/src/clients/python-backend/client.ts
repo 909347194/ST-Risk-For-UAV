@@ -55,8 +55,8 @@ export class PythonBackendClient {
 
   // ── 业务快捷方法 ──
 
-  /** 航线规划（带空域障碍物时单次可跑到数秒，超时放宽） */
-  async planPath(params: Record<string, unknown>, timeoutMs = 60000) {
+  /** 航线规划（带空域障碍物时单次可跑到数十秒，8 km 约 30 s、13 km 约 60 s） */
+  async planPath(params: Record<string, unknown>, timeoutMs = 300000) {
     return this.post('/api/v1/paths/plan', params, timeoutMs);
   }
 
