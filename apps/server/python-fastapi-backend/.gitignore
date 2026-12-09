@@ -10,10 +10,11 @@ scripts/*
 # 例外：拉萨数据目录的构建/联调脚本（README 引用）
 !scripts/build_world_lhasa.py
 !scripts/run_lhasa_pipeline.py
-# 例外：单基站改造（基站灌库、共用坐标工具、Phase 0 验收）
+# 例外：单基站改造（基站灌库、共用坐标工具、Phase 0 验收与基线）
 !scripts/seed_bases_lhasa.py
 !scripts/_lhasa_geo.py
 !scripts/e2e_single_base.py
+!scripts/baseline_single_base.py
 
 # 数据目录：世界与结果由脚本重建，不入库（建筑 9.8 MB / DEM 0.5 MB / run.json 每次刷新）
 data/worlds/*/building/
