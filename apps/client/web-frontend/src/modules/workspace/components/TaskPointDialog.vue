@@ -84,6 +84,25 @@
                   @input="setAlt(row, $event)"
                 />
               </div>
+              <div class="field">
+                <label>
+                  载荷 (kg)
+                  <span v-if="row.payload !== null" class="auto-tag parsed" title="从你的话里识别出来的，可改">已识别</span>
+                </label>
+                <input
+                  class="input mono"
+                  type="number"
+                  min="0"
+                  max="1000"
+                  step="0.5"
+                  :value="row.payload ?? ''"
+                  placeholder="未指定"
+                  @input="setPayload(row, $event)"
+                />
+              </div>
+            </div>
+
+            <div class="row-actions">
               <button class="btn pick" :class="{ on: row.lon !== null && row.lat !== null }" @click="mission.clarifyPick(row.key)">
                 {{ row.lon === null || row.lat === null ? '地图选点' : '重选位置' }}
               </button>
@@ -172,6 +191,12 @@ function setAlt(row: ClarifyRow, event: Event) {
   // 清空输入 = 留空 = 自动判定
   row.alt = numOrNull(event);
 }
+
+function setPayload(row: ClarifyRow, event: Event) {
+  // 清空 = 没指定载荷（落库按 0）；负数一律当没填
+  const value = numOrNull(event);
+  row.payload = value !== null && value > 0 ? value : null;
+}
 </script>
 
 <style scoped>
@@ -259,6 +284,11 @@ function setAlt(row: ClarifyRow, event: Event) {
 .row-grid .input {
   height: 28px;
 }
+.row-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: var(--sp-2);
+}
 .auto-tag {
   margin-left: 4px;
   padding: 0 4px;
@@ -266,6 +296,10 @@ function setAlt(row: ClarifyRow, event: Event) {
   background: var(--brand-soft);
   color: var(--brand);
   font-size: var(--fs-xs);
+}
+.auto-tag.parsed {
+  background: var(--ok-soft, var(--brand-soft));
+  color: var(--ok-text, var(--brand));
 }
 .input.auto {
   color: var(--muted);

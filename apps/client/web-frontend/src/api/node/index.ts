@@ -87,7 +87,14 @@ export const nodeApi = {
     options: {
       execute?: boolean;
       algorithm?: string;
-      locations?: Array<{ x: number; y: number; z?: number; name?: string }>;
+      locations?: Array<{
+        x: number;
+        y: number;
+        z?: number;
+        name?: string;
+        /** 用户在弹框里确认/改过的载荷（kg） */
+        payload_weight?: number;
+      }>;
     } = {},
   ) {
     return http

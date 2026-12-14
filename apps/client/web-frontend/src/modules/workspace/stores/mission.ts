@@ -44,6 +44,12 @@ export interface ClarifyRow {
   alt: number | null;
   /** 自动判定出来的高度（楼顶/空地），仅用于回显；alt 为 null 时以它为准 */
   autoAlt: number | null;
+  /**
+   * 该任务点的载荷（kg）。
+   * 解析阶段识别到就预填（「送 7 公斤物资」→7），用户可在弹框里改；
+   * null = 没识别到也没填，落库按 0 处理。
+   */
+  payload: number | null;
   /** 地名没命中时库里的相似项，纯提示 */
   suggestions: string[];
   /** 位置是解析阶段就定下来的（不是用户刚点的） */
@@ -459,6 +465,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       lat: input.lat ?? null,
       alt: input.alt ?? null,
       autoAlt: input.autoAlt ?? null,
+      payload: input.payload ?? null,
       suggestions: input.suggestions ?? [],
       fromParse: input.fromParse ?? false,
     };
@@ -473,6 +480,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         lon: pos?.lon ?? null,
         lat: pos?.lat ?? null,
         alt: task.position.z > 0 ? clampAlt(task.position.z) : null,
+        // 解析出载荷就预填，让用户看得见系统听懂了没有、也能改
+        payload: task.payload_weight > 0 ? task.payload_weight : null,
         fromParse: Boolean(pos),
       });
     });
@@ -489,6 +498,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       lat: task.resolved ? task.lat : null,
       alt: task.z > 0 ? clampAlt(task.z) : null,
       autoAlt: null,
+      payload: task.payload_weight && task.payload_weight > 0 ? task.payload_weight : null,
       suggestions: task.suggestions ?? [],
       fromParse: task.resolved,
     }));
@@ -625,6 +635,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         y: local.y,
         z: row.alt === null ? 0 : clampAlt(row.alt),
         name: row.name.trim() || '任务点',
+        // 用户确认/改过的载荷回传后端；没填就不带，让后端用模型解析值
+        ...(row.payload !== null ? { payload_weight: row.payload } : {}),
       };
     });
   }
@@ -644,7 +656,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         poi: null,
         position: { x: loc.x, y: loc.y, z: loc.z },
         priority: base?.priority ?? 'medium',
-        payload_weight: base?.payload_weight ?? 0,
+        // 弹框里用户确认/改过的载荷优先，其次才是解析原值
+        payload_weight: loc.payload_weight ?? base?.payload_weight ?? 0,
         time_limit: base?.time_limit ?? null,
         positionSource: 'caller',
         coordinateMissing: false,
@@ -727,9 +740,12 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       busy.value = '';
 
       const chain = parsed.tasks.map((task, i) => `${i + 1}.${task.name}`).join(' ');
+      // 载荷回显：让用户确认系统听懂了「送 7 公斤」没有，别等到落库才发现没生效
+      const payloads = parsed.tasks.map((task) => task.payload_weight).filter((w) => w > 0);
+      const payloadText = payloads.length > 0 ? `；载荷 ${payloads.join(' / ')} kg` : '';
       session.pushMessage(
         'assistant',
-        `已按你确认的任务点执行：${chain}（巡航 ${alt} m；终点高度按楼顶/空地自动定）`,
+        `已按你确认的任务点执行：${chain}（巡航 ${alt} m；终点高度按楼顶/空地自动定${payloadText}）`,
         'info',
       );
     } else {
@@ -1893,26 +1909,62 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     }
     endPlanProgress();
 
-    const unassigned = result.unassigned_tasks.length > 0 ? `\n未分配任务：${result.unassigned_tasks.join('、')}` : '';
+    // 任务 id → 任务名：未分配列表绝不能把 nl-xxxx 这种内部 id 甩给用户，
+    // 他要的是「拉萨站没派出去」，不是一串哈希。
+    const nameOfTask = (tid: string) => {
+      const hit = usableById.get(tid);
+      const name = hit?.task.place || hit?.task.name;
+      return name ? name.split(/\s+/)[0] : tid;
+    };
+
+    const unassigned =
+      result.unassigned_tasks.length > 0
+        ? `\n未分配任务：${result.unassigned_tasks.map(nameOfTask).join('、')}`
+        : '';
     // 后端给了逐条原因（电量不足/载荷余量不足/运力不足），要原样透给用户，
-    // 不能只说"未分配"——用户需要知道是换机、换点还是加机才能解决
+    // 不能只说"未分配"——用户需要知道是换机、换点还是加机才能解决。
+    // 注意别硬截断成两条又不说明：后端是按**全部机型**逐架给的原因，
+    // 只列两架会让用户以为"其余 8 架明明有电"。
     const reasons = result.unassigned_reasons ?? {};
-    const reasonText = Object.entries(reasons).length > 0
-      ? `\n原因：\n${Object.entries(reasons)
-          .map(([tid, why]) => `  ${tid}：${why.slice(0, 2).join('；')}`)
-          .join('\n')}`
-      : '';
-    const algoText = result.algorithm_used === 'locked' ? '按你的指派锁定（不重新分车）' : result.algorithm_used;
+    const fleetTotal = parsed.request.uavs.length;
+    const reasonText =
+      Object.entries(reasons).length > 0
+        ? `\n原因：\n${Object.entries(reasons)
+            .map(([tid, why]) => {
+              const head = why.slice(0, 2).join('；');
+              const rest = why.length - 2;
+              // 逐架原因条数 = 全部机型都不行；少于总数则是有可行机被占满
+              const allInfeasible = why.length >= fleetTotal;
+              const tail =
+                rest > 0
+                  ? `（另有 ${rest} 架${allInfeasible ? '同样不可行，缺口更大' : '未列出'}）`
+                  : '';
+              return `  ${nameOfTask(tid)}：${head}${tail}`;
+            })
+            .join('\n')}`
+        : '';
+    const algoText =
+      result.algorithm_used === 'locked' ? '按你的指派锁定（不重新选机）' : result.algorithm_used;
+    // 区分「用户要求的点数」与「实际分出去的点数」：原来写成「4 个点」会把
+    // 3 个未分配的点也算进去，读起来像四个都投完了。
+    const assignedCount = result.allocations.length;
+    const unassignedCount = result.unassigned_tasks.length;
+    const countText =
+      unassignedCount > 0
+        ? `${assignedCount} 个点（另有 ${unassignedCount} 个点无法分配）`
+        : `${assignedCount} 个点`;
     session.pushMessage(
       'assistant',
-      `投送完成：${sorties.length} 架机、${usable.length} 个点，${algoText}。\n` +
+      `已生成方案：${sorties.length} 架机、${countText}，${algoText}。\n` +
         (planned.length > 0 ? `已生成航线：\n${planned.join('\n')}` : '没有生成任何航线。') +
         (failures.length > 0 ? `\n未规划：\n${failures.join('\n')}` : '') +
         unassigned +
         reasonText +
-        '\n左侧每条都是一整条航线（含返航），点开即可查看。',
+        '\n左侧每条都是一整条航线（含返航），点开即可查看。' +
+        '\n注意：当前只生成了方案，无人机尚未下发执行。',
       'allocate',
-      { allocations: result.allocations.length, unassigned: result.unassigned_tasks.length, algorithm: result.algorithm_used },
+      // allocations 报**架次**而不是点数：2 架机串 3 个点时报 3 会和实际航线条数对不上
+      { allocations: sorties.length, unassigned: unassignedCount, algorithm: result.algorithm_used },
     );
     void fleet.loadUavs();
 

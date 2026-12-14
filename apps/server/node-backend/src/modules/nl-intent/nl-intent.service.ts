@@ -147,6 +147,8 @@ export interface ClarifyTaskInfo {
   suggestions: string[];
   /** 位置是否已确定 */
   resolved: boolean;
+  /** 模型解析出的载荷（kg）；弹框据此回显，用户可改 */
+  payload_weight: number;
 }
 
 export interface ParseResult {
@@ -220,7 +222,14 @@ export class NlIntentService {
       execute?: boolean;
       algorithm?: string;
       /** 用户在补点弹框里确认过的坐标（局部米制），按下标对应 tasks */
-      locations?: Array<{ x: number; y: number; z?: number; name?: string }>;
+      locations?: Array<{
+        x: number;
+        y: number;
+        z?: number;
+        name?: string;
+        /** 用户在弹框里确认/改过的载荷（kg）；给了就覆盖模型解析值 */
+        payload_weight?: number;
+      }>;
     } = {},
   ): Promise<ParseResult> {
     const warnings: string[] = [];
@@ -296,6 +305,8 @@ export class NlIntentService {
 
     const tasks: ParsedTask[] = [];
     const unresolved: Array<{ index: number; place: string; suggestions: string[] }> = [];
+    /** 本批已用过的 task id → 出现次数；同地点多次出现时靠它派生 `-2`/`-3` 后缀 */
+    const usedIds = new Map<string, number>();
 
     // 行数取两者最大值：弹框里补出来的点可能比 LLM 识别到的任务还多
     // （「三个点」这种没名没坐标的话，模型给不出任务，全靠用户点图）
@@ -334,15 +345,18 @@ export class NlIntentService {
       const name = caller?.name || t.name || t.place_name || `任务${i + 1}`;
       tasks.push({
         // id 用**地名**而不是任务名：同一地点叫「大昭寺巡检」还是「大昭寺」
-        // 都应该落到同一行，免得每次换措辞就在 tasks 表里多一条
-        id: taskIdFor(t.place_name || name, position),
+        // 都应该落到同一行，免得每次换措辞就在 tasks 表里多一条。
+        // 但**同一句话里**同地点出现多次（「两架去大昭寺」）必须拆成不同行：
+        // 否则 id 撞车会让整批 INSERT ... ON CONFLICT 直接报错，一条都写不进去。
+        id: nextTaskId(t.place_name || name, position, usedIds),
         name,
         place: t.place_name ?? null,
         craft: normalizeCraft(t.craft),
         poi,
         position,
         priority: t.priority ?? 'medium',
-        payload_weight: t.payload_weight_kg ?? 0,
+        // 弹框里用户确认/改过的载荷优先；没动过才用模型解析值
+        payload_weight: caller?.payload_weight ?? t.payload_weight_kg ?? 0,
         time_limit: t.time_limit_sec ?? null,
         positionSource,
         coordinateMissing: positionSource === 'none',
@@ -368,6 +382,7 @@ export class NlIntentService {
           z: t.position.z,
           suggestions: hintByIndex.get(index) ?? [],
           resolved: !t.coordinateMissing,
+          payload_weight: t.payload_weight,
         })),
       );
     }
@@ -815,4 +830,26 @@ function taskIdFor(name: string, pos: { x: number; y: number }): string {
     .digest('hex')
     .slice(0, 12);
   return `nl-${h}`;
+}
+
+/**
+ * 本批内不撞车的任务 id。
+ *
+ * 语义：**一个任务 = 地点 × 架次**。
+ * - 跨指令：同一地点仍复用同一行（保持「不越攒越多」的原设计）。
+ * - 同指令：同一地点出现多次（「两架去大昭寺」）必须拆成不同行 —— 否则 id 撞车，
+ *   `INSERT ... ON CONFLICT (id) DO UPDATE` 会因「一行被影响两次」整批报错，
+ *   任务一条都写不进库（表现为 warnings 里的「tasks 落库失败」）。
+ *
+ * 第一次出现用裸 id（与历史数据兼容），第二个起追加 `-2` / `-3`…
+ */
+export function nextTaskId(
+  name: string,
+  pos: { x: number; y: number },
+  used: Map<string, number>,
+): string {
+  const base = taskIdFor(name, pos);
+  const seen = used.get(base) ?? 0;
+  used.set(base, seen + 1);
+  return seen === 0 ? base : `${base}-${seen + 1}`;
 }

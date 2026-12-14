@@ -215,6 +215,8 @@ export interface ClarifyTaskInfo {
   z: number;
   suggestions: string[];
   resolved: boolean;
+  /** 模型解析出的载荷（kg）；弹框据此回显，用户可改 */
+  payload_weight: number;
 }
 
 /** POST /nl/parse 的 422 报文体：地名没落地时让前端弹框补点 */

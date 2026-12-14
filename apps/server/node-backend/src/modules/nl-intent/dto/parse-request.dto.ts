@@ -22,6 +22,13 @@ export const ParseRequestDto = z.object({
         z: z.number().min(0).max(1000).optional(),
         /** 用户给该点起的名字；LLM 没识别出任务时靠它补出任务名 */
         name: z.string().max(80).optional(),
+        /**
+         * 用户在弹框里确认/修改过的载荷（kg）。
+         *
+         * 弹框会回显 LLM 解析出的载荷（"送 7 公斤物资"→7），用户可改；
+         * 给了就以它为准，覆盖模型解析值 —— 否则用户只能干看着，没法修正。
+         */
+        payload_weight: z.number().min(0).max(1000).optional(),
       }),
     )
     .optional(),

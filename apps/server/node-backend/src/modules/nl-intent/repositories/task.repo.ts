@@ -23,11 +23,30 @@ export interface TaskWrite {
 export class TaskRepo {
   private readonly logger = new Logger(TaskRepo.name);
 
-  /** 幂等写入：同 id 覆盖（重复解析同一地名不会产生新行） */
+  /**
+   * 幂等写入：同 id 覆盖（重复解析同一地名不会产生新行）
+   *
+   * 上游已保证同批 id 唯一（见 service 的 `nextTaskId`），但这里仍做去重兜底：
+   * `INSERT ... ON CONFLICT (id) DO UPDATE` 遇到**同批重复主键**会整条语句报错
+   * （"ON CONFLICT DO UPDATE command cannot affect row a second time"），
+   * 结果是一条都写不进去 —— 比少写一条严重得多。
+   * 去重后返回实际写入条数，上层据此提示「落库 n/m 条」。
+   */
   async upsertMany(tasks: TaskWrite[]): Promise<number> {
     if (tasks.length === 0) return 0;
+
+    // 同批按 id 去重，保留**最后**一条（与 upsert 覆盖语义一致：后写的赢）
+    const deduped = new Map<string, TaskWrite>();
+    for (const t of tasks) deduped.set(t.id, t);
+    const rowsToWrite = [...deduped.values()];
+    if (rowsToWrite.length < tasks.length) {
+      this.logger.warn(
+        `tasks 同批出现重复 id：收到 ${tasks.length} 条，去重后 ${rowsToWrite.length} 条`,
+      );
+    }
+
     const payload = JSON.stringify(
-      tasks.map((t) => ({
+      rowsToWrite.map((t) => ({
         id: t.id,
         name: t.name,
         x: t.position.x,
