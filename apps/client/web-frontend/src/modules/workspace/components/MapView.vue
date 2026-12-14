@@ -246,7 +246,10 @@ function setupViewer() {
         url: 'https://{s}.tile.openstreetmap.de/{z}/{x}/{y}.png',
         subdomains: ['a', 'b', 'c'],
         credit: new Cesium.Credit('© OpenStreetMap contributors'),
-        maximumLevel: 16,
+        // 上限 16 时，镜头一拉近（实测相机高 320 m、俯角 40°）影像层级就顶在 16，
+        // 实际需要 17~18 级，底图被放大 4 倍，路名汉字糊成一片巨型贴图。
+        // 放到 18 后同一视角实测影像层级分布 16/17/18，304 个瓦片请求 0 失败。
+        maximumLevel: 18,
       }),
     ),
     terrainProvider: new Cesium.EllipsoidTerrainProvider(),
