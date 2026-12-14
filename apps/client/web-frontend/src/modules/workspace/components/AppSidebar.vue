@@ -336,7 +336,7 @@ function swatchColor(id: string): string {
   flex: 0 0 auto;
   border-radius: 9px;
   background: var(--brand);
-  color: #fff;
+  color: var(--on-brand);
   font-size: var(--fs-sm);
   font-weight: 600;
   display: grid;
@@ -441,7 +441,7 @@ function swatchColor(id: string): string {
   flex: 0 0 auto;
   border-radius: var(--r-sm);
   background: var(--panel-sunken);
-  color: #fff;
+  color: var(--on-brand);
   font-size: var(--fs-xs);
   display: grid;
   place-items: center;
@@ -569,7 +569,7 @@ function swatchColor(id: string): string {
 }
 .task-item.active .task-no {
   background: var(--brand);
-  color: #fff;
+  color: var(--on-brand);
 }
 .task-swatch {
   flex: 0 0 auto;

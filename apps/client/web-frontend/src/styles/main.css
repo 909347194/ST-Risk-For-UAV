@@ -11,6 +11,9 @@
   --panel-sunken: #f1f5f9;
   --line: #e5e9f0;
   --line-strong: #d5dbe6;
+  /* 地图画布底色。Cesium 的 scene.backgroundColor 不吃 CSS 变量，
+     MapView 里那份字面量必须与这里同值（#eef2f7），改这里记得一起改 */
+  --map-bg: #eef2f7;
 
   /* 文本（muted 提到 #64748b，白底对比度 4.8:1，低于 11px 的字也能读） */
   --text: #111827;
@@ -24,6 +27,8 @@
   --brand-soft: #eef4ff;
   --brand-line: rgba(37, 99, 235, 0.35);
   --focus-ring: 0 0 0 3px rgba(37, 99, 235, 0.16);
+  /* 压在品牌色 / 深色浮层上的文字色，组件里不要再写 #fff */
+  --on-brand: #ffffff;
 
   /* 语义状态：主色 + 浅底 + 描边，三件套一起用 */
   --ok: #16a34a;

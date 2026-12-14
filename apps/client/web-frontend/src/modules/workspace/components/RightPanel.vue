@@ -843,7 +843,7 @@ function sendExample(text: string) {
 }
 .user .bubble {
   background: var(--brand);
-  color: #fff;
+  color: var(--on-brand);
   border-bottom-right-radius: 3px;
 }
 .assistant .bubble {

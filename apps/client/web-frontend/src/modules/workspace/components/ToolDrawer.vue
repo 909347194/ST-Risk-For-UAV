@@ -230,7 +230,7 @@
           </div>
           <div v-for="bar in riskView.bars" :key="bar.label" class="bar-row">
             <span>{{ bar.label }}</span>
-            <i><em :style="{ width: bar.value * 100 + '%', background: bar.color }"></em></i>
+            <i><em :class="bar.tone" :style="{ width: bar.value * 100 + '%' }"></em></i>
             <span class="mono">{{ Math.round(bar.value * 100) }}%</span>
           </div>
           <div v-if="riskView.details.length" class="reasons">{{ riskView.details.join('；') }}</div>
@@ -467,9 +467,9 @@ const riskView = computed(() => {
     pass: Boolean(data?.pass_check),
     details: a.details ?? [],
     bars: [
-      { label: '碰撞', value: a.collision_risk, color: '#ef4444' },
-      { label: '气象', value: a.weather_risk, color: '#f59e0b' },
-      { label: '电量', value: a.battery_risk, color: '#2563eb' },
+      { label: '碰撞', value: a.collision_risk, tone: 'danger' },
+      { label: '气象', value: a.weather_risk, tone: 'warn' },
+      { label: '电量', value: a.battery_risk, tone: 'brand' },
     ],
   };
 });
@@ -816,5 +816,15 @@ watch(
   display: block;
   height: 100%;
   border-radius: 3px;
+}
+/* 条形颜色走语义 token，不写死色值（main.css 是唯一 token 来源） */
+.bar-row em.danger {
+  background: var(--danger);
+}
+.bar-row em.warn {
+  background: var(--warn);
+}
+.bar-row em.brand {
+  background: var(--brand);
 }
 </style>

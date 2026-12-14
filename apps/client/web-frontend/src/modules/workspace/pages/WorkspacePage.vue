@@ -189,7 +189,7 @@ async function refreshAll() {
   overflow: hidden;
   box-shadow: var(--shadow-sm);
   border: 1px solid var(--line);
-  background: #eef2f7;
+  background: var(--map-bg);
 }
 .map-loading {
   position: absolute;

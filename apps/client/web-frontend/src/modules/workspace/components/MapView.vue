@@ -916,7 +916,7 @@ defineExpose({ setMode });
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: #eef2f7;
+  background: var(--map-bg);
 }
 .cesium-host {
   position: absolute;
@@ -997,14 +997,14 @@ defineExpose({ setMode });
   padding: 7px 12px;
   border-radius: var(--r-full);
   background: rgba(31, 41, 55, 0.92);
-  color: #fff;
+  color: var(--on-brand);
   font-size: var(--fs-sm);
   box-shadow: var(--shadow-md);
 }
 .pick-hint button {
   border: 0;
   background: rgba(255, 255, 255, 0.16);
-  color: #fff;
+  color: var(--on-brand);
   border-radius: var(--r-full);
   padding: 3px 9px;
   font-size: var(--fs-xs);
@@ -1053,20 +1053,22 @@ defineExpose({ setMode });
   border-radius: 50%;
   margin-right: 4px;
 }
+/* 图例色走 token；Cesium 那份字面量（START_COLOR / GOAL_COLOR / RETURN_COLOR …）
+   不吃 CSS 变量，两边必须同值：起点 --ok、终点 --danger、返航 --warn、待确认 --info、无人机 --brand */
 .dot.start {
-  background: #16a34a;
+  background: var(--ok);
 }
 .dot.goal {
-  background: #ef4444;
+  background: var(--danger);
 }
 .dot.uav {
-  background: #2563eb;
+  background: var(--brand);
 }
 .dot.clarify {
-  background: #0ea5e9;
+  background: var(--info);
 }
 .dot.return {
-  background: #7c3aed;
+  background: var(--warn);
 }
 .credit {
   color: var(--muted);
