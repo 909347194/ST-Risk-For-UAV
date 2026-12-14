@@ -109,6 +109,16 @@ const STOP_TEXT_COLOR = Cesium.Color.fromCssColorString('#92400e');
 const CLARIFY_COLOR = Cesium.Color.fromCssColorString('#0ea5e9');
 const CLARIFY_TEXT_COLOR = Cesium.Color.fromCssColorString('#0369a1');
 
+/**
+ * 多条航线并排时的区分色，取 main.css 的 --series-1..8（token 唯一来源）。
+ * 读不到（样式没加载完 / SSR）就退回单条航线的深蓝。
+ */
+function seriesColor(index: number): Cesium.Color {
+  const styles = getComputedStyle(document.documentElement);
+  const raw = styles.getPropertyValue(`--series-${(index % 8) + 1}`).trim();
+  return raw ? Cesium.Color.fromCssColorString(raw) : ROUTE_COLOR;
+}
+
 /** 选点提示文案：任务点要带上是哪一行 */
 const pickLabel = computed(() => {
   if (mission.picking === 'start') return '起点';
@@ -433,49 +443,64 @@ function drawRoute() {
   if (!source) return;
   source.entities.removeAll();
 
-  // 单机巡回：一条任务一条完整航线（去程各段 + 返航段）
-  const route = mission.activeRoute;
-  if (route) {
-    drawMissionRoute(source, route);
-    return;
-  }
+  // 默认把全部已算好的航线都画出来：派三架只看得到一条线时，用户没法判断
+  // 航线之间有没有打架。当前选中的那条保持醒目，其余降为半透明。
+  const items = mission.visibleRoutes;
+  if (items.length === 0) return;
+  const multi = items.length > 1;
+  items.forEach((item) => {
+    const color = multi ? seriesColor(item.colorIndex) : ROUTE_COLOR;
+    const dim = multi && !item.active;
+    if (item.route) {
+      drawMissionRoute(source, item.route, { color, dim });
+      return;
+    }
+    if (item.plan) drawPlanRoute(source, item.plan, { color, dim });
+  });
+}
 
-  const plan = mission.plan;
-  if (!plan) return;
-
+/** 单段航线：白描边 + 芯线 + 微弱辉光，起终点各一个标记 */
+function drawPlanRoute(
+  source: Cesium.CustomDataSource,
+  plan: NonNullable<typeof mission.plan>,
+  opts: { color: Cesium.Color; dim: boolean },
+) {
+  const { color, dim } = opts;
   const points = plan.plan.waypoints
     .filter((w) => w.lon !== null && w.lat !== null)
     .map((w) => cartesian(w.lon!, w.lat!, w.z));
 
   if (points.length >= 2) {
-    // 浅色底图上用白色描边 + 深蓝芯线，保证任何缩放下都清晰
+    // 浅色底图上用白色描边 + 深色芯线，保证任何缩放下都清晰
     source.entities.add({
       polyline: {
         positions: points,
-        width: 9,
+        width: dim ? 6 : 9,
         arcType: Cesium.ArcType.NONE,
-        material: Cesium.Color.WHITE.withAlpha(0.85),
+        material: Cesium.Color.WHITE.withAlpha(dim ? 0.55 : 0.85),
       },
     });
     source.entities.add({
       polyline: {
         positions: points,
-        width: 4.5,
+        width: dim ? 3 : 4.5,
         arcType: Cesium.ArcType.NONE,
-        material: ROUTE_COLOR,
+        material: dim ? color.withAlpha(0.55) : color,
       },
     });
-    source.entities.add({
-      polyline: {
-        positions: points,
-        width: 16,
-        arcType: Cesium.ArcType.NONE,
-        material: new Cesium.PolylineGlowMaterialProperty({
-          glowPower: 0.12,
-          color: Cesium.Color.fromCssColorString('#38bdf8').withAlpha(0.22),
-        }),
-      },
-    });
+    if (!dim) {
+      source.entities.add({
+        polyline: {
+          positions: points,
+          width: 16,
+          arcType: Cesium.ArcType.NONE,
+          material: new Cesium.PolylineGlowMaterialProperty({
+            glowPower: 0.12,
+            color: color.withAlpha(0.22),
+          }),
+        },
+      });
+    }
   }
 
   const start = plan.start;
@@ -486,15 +511,16 @@ function drawRoute() {
   const goalAlt = goal.z > 0 ? goal.z : alt;
   source.entities.add({
     position: cartesian(start.lon, start.lat, alt),
-    point: { pixelSize: 11, color: START_COLOR, outlineColor: Cesium.Color.WHITE, outlineWidth: 2 },
-    label: labelOpts('起点', START_COLOR),
+    point: { pixelSize: dim ? 8 : 11, color: START_COLOR, outlineColor: Cesium.Color.WHITE, outlineWidth: 2 },
+    label: dim ? undefined : labelOpts('起点', START_COLOR),
   });
   source.entities.add({
     position: cartesian(goal.lon, goal.lat, goalAlt),
-    point: { pixelSize: 11, color: GOAL_COLOR, outlineColor: Cesium.Color.WHITE, outlineWidth: 2 },
-    label: labelOpts('终点', GOAL_COLOR),
+    point: { pixelSize: dim ? 8 : 11, color: GOAL_COLOR, outlineColor: Cesium.Color.WHITE, outlineWidth: 2 },
+    label: dim ? undefined : labelOpts('终点', GOAL_COLOR),
   });
 
+  if (dim) return;
   for (const [lon, lat, top] of [
     [start.lon, start.lat, alt],
     [goal.lon, goal.lat, goalAlt],
@@ -513,8 +539,13 @@ function drawRoute() {
   }
 }
 
-/** 单机巡回航线：去程深蓝实线，返航紫色虚线，停靠点按顺序编号 */
-function drawMissionRoute(source: Cesium.CustomDataSource, route: MissionRoute) {
+/** 单机巡回航线：去程实线，返航橙色虚线，停靠点按顺序编号 */
+function drawMissionRoute(
+  source: Cesium.CustomDataSource,
+  route: MissionRoute,
+  opts: { color: Cesium.Color; dim: boolean },
+) {
+  const { color, dim } = opts;
   const alt = route.altitude;
   for (const leg of route.legs) {
     const points = leg.waypoints.map((w) => cartesian(w.lon, w.lat, w.z || alt));
@@ -528,33 +559,35 @@ function drawMissionRoute(source: Cesium.CustomDataSource, route: MissionRoute) 
       source.entities.add({
         polyline: {
           positions: points,
-          width: 3.6,
+          width: dim ? 2.6 : 3.6,
           arcType: Cesium.ArcType.NONE,
           material: new Cesium.PolylineDashMaterialProperty({
-            color: RETURN_COLOR,
+            color: dim ? RETURN_COLOR.withAlpha(0.6) : RETURN_COLOR,
             dashLength: 20,
           }),
         },
       });
-      const mid = points[Math.floor(points.length / 2)];
-      source.entities.add({ position: mid, label: labelOpts('返航', RETURN_COLOR) });
+      if (!dim) {
+        const mid = points[Math.floor(points.length / 2)];
+        source.entities.add({ position: mid, label: labelOpts('返航', RETURN_COLOR) });
+      }
       continue;
     }
 
     source.entities.add({
       polyline: {
         positions: points,
-        width: 8.5,
+        width: dim ? 6 : 8.5,
         arcType: Cesium.ArcType.NONE,
-        material: Cesium.Color.WHITE.withAlpha(0.85),
+        material: Cesium.Color.WHITE.withAlpha(dim ? 0.55 : 0.85),
       },
     });
     source.entities.add({
       polyline: {
         positions: points,
-        width: 4.2,
+        width: dim ? 3 : 4.2,
         arcType: Cesium.ArcType.NONE,
-        material: ROUTE_COLOR,
+        material: dim ? color.withAlpha(0.55) : color,
       },
     });
   }
@@ -566,8 +599,8 @@ function drawMissionRoute(source: Cesium.CustomDataSource, route: MissionRoute) 
       route.legs[0]?.from.lat ?? route.stops[0].lat,
       route.legs[0]?.waypoints[0]?.z ?? alt,
     ),
-    point: { pixelSize: 11, color: START_COLOR, outlineColor: Cesium.Color.WHITE, outlineWidth: 2 },
-    label: labelOpts(route.returnHome ? '起飞 / 返航点' : '起飞点', START_COLOR),
+    point: { pixelSize: dim ? 8 : 11, color: START_COLOR, outlineColor: Cesium.Color.WHITE, outlineWidth: 2 },
+    label: dim ? undefined : labelOpts(route.returnHome ? '起飞 / 返航点' : '起飞点', START_COLOR),
   });
 
   // 依次经过的停靠点：高度取该段航点末点的 z（楼顶+10 / 空地 10 的实际值），
@@ -579,12 +612,12 @@ function drawMissionRoute(source: Cesium.CustomDataSource, route: MissionRoute) 
     source.entities.add({
       position: cartesian(stop.lon, stop.lat, stopZ),
       point: {
-        pixelSize: 13,
+        pixelSize: dim ? 9 : 13,
         color: STOP_COLOR,
         outlineColor: Cesium.Color.WHITE,
-        outlineWidth: 2.5,
+        outlineWidth: dim ? 1.5 : 2.5,
       },
-      label: labelOpts(`${index + 1} ${stop.name}`, STOP_TEXT_COLOR),
+      label: dim ? undefined : labelOpts(`${index + 1} ${stop.name}`, STOP_TEXT_COLOR),
     });
   });
 }

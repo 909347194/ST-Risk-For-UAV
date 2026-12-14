@@ -51,6 +51,13 @@
       <div class="section-label task-label">
         <span class="label">任务</span>
         <span class="label-count">{{ mission.tasks.length }}</span>
+        <button
+          class="route-toggle"
+          :title="mission.showAllRoutes ? '地图上同时显示全部航线，点此只看当前这条' : '地图上只看当前这条，点此显示全部航线'"
+          @click="mission.showAllRoutes = !mission.showAllRoutes"
+        >
+          {{ mission.showAllRoutes ? '全部航线' : '仅当前' }}
+        </button>
       </div>
       <div class="task-list scroll-y">
         <button
@@ -62,6 +69,12 @@
           @click="pickTask(task.id)"
         >
           <span class="task-no">{{ index + 1 }}</span>
+          <span
+            v-if="swatchColor(task.id)"
+            class="task-swatch"
+            :style="{ background: swatchColor(task.id) }"
+            title="地图上这条航线的颜色"
+          ></span>
           <div class="task-body">
             <div class="task-head">
               <span class="task-title ellipsis">{{ task.title }}</span>
@@ -143,11 +156,18 @@ async function openSpace(id: string) {
   emit('select');
 }
 
-/** 点任务：只显示这条任务的航线，其它航线全部清掉。
+/** 点任务：高亮这条任务的航线；默认其余航线仍可见（可在「全部航线 / 仅当前」切换）。
  *  注意不要发 select 事件 —— 那是「切换工程」的语义，
  *  父组件收到后会再用旧 state 恢复一次，把刚选的任务覆盖回去。 */
 function pickTask(id: string) {
   void mission.selectTask(id);
+}
+
+/** 任务卡色块：与地图上那条航线同一个 --series-N，颜色才对得上 */
+function swatchColor(id: string): string {
+  const item = mission.visibleRoutes.find((route) => route.id === id);
+  if (!item || mission.visibleRoutes.length < 2) return '';
+  return `var(--series-${(item.colorIndex % 8) + 1})`;
 }
 </script>
 
@@ -409,6 +429,27 @@ function pickTask(id: string) {
 .task-item.active .task-no {
   background: var(--brand);
   color: #fff;
+}
+.task-swatch {
+  flex: 0 0 auto;
+  width: 4px;
+  height: 20px;
+  margin-top: 1px;
+  border-radius: var(--r-full);
+}
+.route-toggle {
+  margin-left: auto;
+  padding: 1px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  background: var(--panel-soft);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.route-toggle:hover {
+  border-color: var(--brand-line);
+  color: var(--brand);
 }
 .task-body {
   flex: 1;

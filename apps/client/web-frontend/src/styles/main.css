@@ -46,6 +46,16 @@
   --info-soft: #f0f9ff;
   --info-line: #bae6fd;
 
+  /* 多条航线并排时的区分色：按顺序轮转，都能在浅色底图上读清 */
+  --series-1: #0369a1;
+  --series-2: #7c3aed;
+  --series-3: #0f766e;
+  --series-4: #b45309;
+  --series-5: #be123c;
+  --series-6: #4338ca;
+  --series-7: #15803d;
+  --series-8: #a21caf;
+
   /* 字号阶梯：最小 11px，再小中文读不动 */
   --fs-xs: 11px;
   --fs-sm: 12px;

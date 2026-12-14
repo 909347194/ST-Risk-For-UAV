@@ -125,6 +125,18 @@ export interface LastAction {
   ts: string;
 }
 
+/** 地图上的一条待画航线：任务卡里的单段 plan 或巡回 route */
+export interface VisibleRoute {
+  id: string;
+  title: string;
+  plan: PlanResult | null;
+  route: MissionRoute | null;
+  /** 是否为当前选中的任务：其余航线降为半透明，避免抢焦点 */
+  active: boolean;
+  /** 配色序号：任务卡上的色块与地图上的线用同一个，保证能对上 */
+  colorIndex: number;
+}
+
 const DEFAULT_START = { lon: 91.1173563, lat: 29.6579511 };
 const DEFAULT_GOAL = { lon: 91.1313483, lat: 29.6516869 };
 
@@ -248,6 +260,63 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     return task?.route ?? null;
   });
 
+  /**
+   * 地图上默认把**所有已算好航线的任务**都画出来。
+   *
+   * 以前只画 activeTaskId 那一条：派三架无人机时图上只有一条线，用户得逐条点开
+   * 才能看到全貌，也没法判断航线之间有没有打架。
+   */
+  const showAllRoutes = ref(true);
+
+  /** 地图要画的航线清单：任务卡里已算好的 + 手动规划出来的那条 */
+  const visibleRoutes = computed<VisibleRoute[]>(() => {
+    const items: VisibleRoute[] = [];
+    for (const task of tasks.value) {
+      if (!task.route && !task.plan) continue;
+      items.push({
+        id: task.id,
+        title: task.title,
+        plan: task.plan,
+        route: task.route ?? null,
+        active: task.id === activeTaskId.value,
+        colorIndex: items.length,
+      });
+    }
+    // 手动规划的单段航线不属于任何任务卡，也要画
+    const orphan = plan.value && !tasks.value.some((t) => t.plan === plan.value);
+    if (orphan) {
+      items.push({
+        id: '__draft__',
+        title: '当前航线',
+        plan: plan.value,
+        route: null,
+        active: true,
+        colorIndex: items.length,
+      });
+    }
+    if (showAllRoutes.value) return items;
+    const only = items.filter((item) => item.active);
+    return only.length > 0 ? only : items.slice(-1);
+  });
+
+  /** 把视野拉到一组任务上：多条航线同时可见时用，避免只盯着第一条 */
+  function fitTasks(list: MissionTask[]): void {
+    const points = list.flatMap((t) => [t.start, t.goal]);
+    if (points.length === 0) return;
+    const lons = points.map((p) => p.lon);
+    const lats = points.map((p) => p.lat);
+    const spanM = Math.max(
+      (Math.max(...lons) - Math.min(...lons)) * 96000,
+      (Math.max(...lats) - Math.min(...lats)) * 111000,
+    );
+    focus.value = {
+      lon: (Math.min(...lons) + Math.max(...lons)) / 2,
+      lat: (Math.min(...lats) + Math.max(...lats)) / 2,
+      alt: Math.max(1400, spanM * 1.6),
+      ts: Date.now(),
+    };
+  }
+
   /** 右侧「航程 / 预计 / 航点 / 高度」统一口径：巡回看整条航线，单段看 plan */
   const routeStats = computed(() => {
     const route = activeRoute.value;
@@ -359,8 +428,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     return tasks.value.find((t) => t.id === id)?.title ?? '';
   }
 
-  /** 点选任务：只保留这条航线，其它航线一律清掉 */
-  async function selectTask(id: string): Promise<void> {
+  /** 点选任务：高亮这条航线；默认仍保留其它航线可见 */
+  async function selectTask(id: string, options?: { focus?: boolean }): Promise<void> {
     const task = tasks.value.find((t) => t.id === id);
     if (!task) return;
     activeTaskId.value = id;
@@ -376,12 +445,15 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       if (fleet.uavs.some((u) => u.id === task.uavId)) fleet.selectedUavId = task.uavId;
     }
 
-    focus.value = {
-      lon: (task.start.lon + task.goal.lon) / 2,
-      lat: (task.start.lat + task.goal.lat) / 2,
-      alt: Math.max(1200, task.route ? task.route.totalDistance * 0.9 : task.plan ? task.plan.plan.totalDistance * 1.4 : 2200),
-      ts: Date.now(),
-    };
+    // 多条航线同时可见时，调用方传 focus:false，由它自己把视野拉给全部航线
+    if (options?.focus !== false) {
+      focus.value = {
+        lon: (task.start.lon + task.goal.lon) / 2,
+        lat: (task.start.lat + task.goal.lat) / 2,
+        alt: Math.max(1200, task.route ? task.route.totalDistance * 0.9 : task.plan ? task.plan.plan.totalDistance * 1.4 : 2200),
+        ts: Date.now(),
+      };
+    }
 
     // 单机巡回：整条航线（含返航）已经算好，直接展示，不再补算单段
     if (task.route) {
@@ -801,6 +873,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       taskPoints: taskPoints.value,
       tasks: tasks.value,
       activeTaskId: activeTaskId.value,
+      showAllRoutes: showAllRoutes.value,
       lastAllocation: allocation.value ? allocation.value.allocations : null,
       updatedAt: new Date().toISOString(),
     });
@@ -1968,8 +2041,12 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     );
     void fleet.loadUavs();
 
-    // 默认展开第一个任务，避免“分配完却没有航线”
-    if (created.length > 0) await selectTask(created[0].id);
+    // 默认高亮第一条；多条航线同时可见，视野拉给全部，避免"派三架只看到一条线"
+    if (created.length > 0) {
+      const all = showAllRoutes.value && created.length > 1;
+      await selectTask(created[0].id, { focus: !all });
+      if (all) fitTasks(created);
+    }
   }
 
   function restore(state: Record<string, unknown> | null) {
@@ -2012,6 +2089,9 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       plan.value = current?.plan ?? null;
       routeVersion.value += 1;
     }
+    if (typeof state.showAllRoutes === 'boolean') {
+      showAllRoutes.value = state.showAllRoutes;
+    }
   }
 
   function clearAll() {
@@ -2040,6 +2120,12 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     if (!value) clarify.pickingKey = null;
   });
 
+  // 切换「全部显示 / 只看当前」要重画地图，并把选择留到下次打开
+  watch(showAllRoutes, () => {
+    routeVersion.value += 1;
+    void persist();
+  });
+
   return {
     draft,
     plan,
@@ -2051,6 +2137,9 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     tasks,
     activeTaskId,
     activeRoute,
+    showAllRoutes,
+    visibleRoutes,
+    fitTasks,
     routeStats,
     clearance,
     picking,
