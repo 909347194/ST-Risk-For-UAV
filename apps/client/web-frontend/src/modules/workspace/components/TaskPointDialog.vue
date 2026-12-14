@@ -3,17 +3,29 @@
     任务点补充弹框：自然语言里没识别到位置 / 高度时弹出。
     高度**默认留空**：留空 = 由后端按「楼顶 + 10 m / 空地 10 m」判定，填了才是指定高度。
     正在地图选点（clarify.pickingKey 有值）时整块让位，把地图完全交给用户点。
+
+    弹框靠右停靠在对话面板上：它要用户「确认位置」，却盖住地图时最致命——
+    远端点场景几个点散在几十公里外，得先关掉弹框才看得到点在哪。
+    遮罩不拦截指针事件，弹框开着也能拖动/缩放地图。
   -->
   <div v-if="clarify.open && !clarify.pickingKey" class="overlay">
-    <div class="dialog">
+    <div class="dialog" :class="{ collapsed }">
       <div class="dialog-head">
         <div>
           <div class="dialog-title">补充任务点</div>
-          <div class="dialog-sub">{{ clarify.reason || '确认位置后再执行；高度留空则按楼顶/空地自动定' }}</div>
+          <div v-if="!collapsed" class="dialog-sub">{{ clarify.reason || '确认位置后再执行；高度留空则按楼顶/空地自动定' }}</div>
         </div>
+        <button
+          class="icon-btn"
+          :title="collapsed ? '展开' : '收起，先看地图'"
+          @click="collapsed = !collapsed"
+        >
+          {{ collapsed ? '▢' : '–' }}
+        </button>
         <button class="icon-btn" title="关闭" @click="mission.clarifyCancel()">×</button>
       </div>
 
+      <template v-if="!collapsed">
       <div class="dialog-body">
         <div class="bulk">
           <span class="bulk-label">统一高度</span>
@@ -130,6 +142,7 @@
           {{ clarify.submitting ? '执行中…' : '确认并执行' }}
         </button>
       </div>
+      </template>
     </div>
   </div>
 </template>
@@ -147,10 +160,16 @@ const clarify = mission.clarify;
 /** 统一高度框：null = 留空（自动），不预填 100 这类默认值 */
 const bulkAlt = ref<number | null>(null);
 
+/** 收起成一条窄栏：用户要先看清地图上几个点的分布时用 */
+const collapsed = ref(false);
+
 watch(
   () => clarify.open,
   (open) => {
-    if (open) bulkAlt.value = clarify.rows[0]?.alt ?? null;
+    if (open) {
+      bulkAlt.value = clarify.rows[0]?.alt ?? null;
+      collapsed.value = false;
+    }
   },
 );
 
@@ -200,19 +219,32 @@ function setPayload(row: ClarifyRow, event: Event) {
 </script>
 
 <style scoped>
-/* 靠左停靠：任务点都画在地图上，弹框居中会把它们全挡掉。
-   左边距跟着侧栏宽度走，折叠成图标条时自动贴过来。 */
+/* 靠右停靠在对话面板上：弹框要用户「确认位置」，盖住地图时最要命——
+   远端点散布在几十公里外，必须先关掉弹框才看得到点在哪。
+   遮罩不拦截指针事件，弹框开着照样能拖动 / 缩放地图。 */
 .overlay {
   display: flex;
   align-items: center;
-  justify-content: flex-start;
-  padding: 24px 24px 24px calc(var(--sidebar-w) + 24px);
-  background: rgba(15, 23, 42, 0.14);
-  backdrop-filter: blur(1px);
+  justify-content: flex-end;
+  padding: 24px;
+  background: transparent;
+  backdrop-filter: none;
+  pointer-events: none;
 }
 .dialog {
-  width: 520px;
-  max-width: calc(100vw - 340px);
+  width: calc(var(--right-w) - 16px);
+  min-width: 320px;
+  max-width: calc(100vw - 48px);
+  pointer-events: auto;
+}
+.dialog.collapsed {
+  width: auto;
+  min-width: 0;
+}
+.dialog.collapsed .dialog-head {
+  align-items: center;
+  border-bottom: 0;
+  padding: 10px 12px;
 }
 .bulk {
   display: flex;
@@ -275,9 +307,10 @@ function setPayload(row: ClarifyRow, event: Event) {
   flex: 1;
   min-width: 0;
 }
+/* 弹框变窄（停在对话面板上）后四列挤不下：经纬度一行、高度+载荷一行 */
 .row-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr 84px 88px;
+  grid-template-columns: 1fr 1fr;
   gap: var(--sp-2);
   align-items: end;
 }
