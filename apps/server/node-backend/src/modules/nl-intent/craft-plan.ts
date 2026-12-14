@@ -122,12 +122,70 @@ export function groupCountsInText(text: string, places: string[]): GroupCount[] 
     const hit = unique.filter((p) => segment.includes(p));
     if (hit.length !== 1) return;
 
-    // 同一地点被多个分组提到时以最后一次为准（「…五架去大昭寺，另外三架也去大昭寺」）
+    // 同一地点被多个分组点到时**相加**（「五架去大昭寺，另外三架也去大昭寺」= 8 架），
+    // 不是以最后一次为准 —— 用户两句都点名了，丢掉哪一句都是少派。
     const at = out.findIndex((g) => g.place === hit[0]);
-    if (at >= 0) out[at] = { place: hit[0], count };
+    if (at >= 0) out[at] = { place: hit[0], count: out[at].count + count };
     else out.push({ place: hit[0], count });
   });
   return out;
+}
+
+/**
+ * 原文里有没有「第 N 架 / 另一架 / 剩下那架」这类**逐架分组标记**。
+ *
+ * 有标记就说明用户是在按架分工（「一架去大昭寺，另一架也去大昭寺」），
+ * 同一个地点出现多次是用户要的，不能当重复点收掉。
+ */
+export function hasCraftGrouping(text: string): boolean {
+  return /第\s*([一二两三四五六七八九十]{1,3}|\d{1,3})\s*(?:架|台)|([一二两三四五六七八九十]|\d{1,3})\s*号\s*机|另\s*(?:外)?\s*一?\s*(?:架|台)|剩\s*下|其\s*余|余\s*下/.test(
+    text,
+  );
+}
+
+export interface PlaceQuota {
+  /** 地名（原文原词） */
+  place: string;
+  /** 这个地点该有几个任务点；1 = 一架一趟 */
+  count: number;
+  /** 原文是否明确点名了这个地点的架数（否则按 1 对 1） */
+  explicit: boolean;
+}
+
+/**
+ * 每个地点**该有几个任务点** —— 校准的唯一依据，模型输出只做参考。
+ *
+ * 两条路都必须走，否则奇偶机数结果会不一样（实测同一句式）：
+ *   - 「派五架去大昭寺、八廓街」模型自己拆成 5+5 共 10 个任务（2/4/6 架时不拆）→ 要**收敛**回 2 个
+ *   - 「派十架…五架去大昭寺，另外五架去八廓街」模型压成 2 个任务 → 要**补齐**到 10 个
+ *
+ * 判定：
+ *   ① 原文点名了某个地点的架数（`groupCountsInText`）→ 就按点名值；
+ *   ② 整句只有**一个**地点、且只出现一次「N 架」且 N ≥ 2（「派三架无人机去大昭寺」）→
+ *      N 架都去这个地点，没有歧义，按 N 个；
+ *   ③ 其余（多地点又没说谁去哪）→ 1 对 1，每个地点 1 个任务点，交给分配器。
+ */
+export function placeQuotasInText(text: string, places: string[]): PlaceQuota[] {
+  const unique = [...new Set(places.filter((p) => p && p.length > 0))];
+  if (unique.length === 0) return [];
+  // 用户在按架分工（「一架去 A，另一架去 B」）时不做任何校准：
+  // 同一地点出现多次是用户要的，交给 splitCraftsByText / 模型给的 craft 处理。
+  if (hasCraftGrouping(text)) return [];
+
+  const groups = new Map(groupCountsInText(text, unique).map((g) => [g.place, g.count]));
+  const marks = [...text.matchAll(/(\d+|[零一二两三四五六七八九十]{1,3})\s*(?:架|台)/g)];
+
+  // 单地点特例只在「整句只有一个架数标记」时成立：
+  // 「三架无人机待命，派最近的一架去大昭寺」有两个标记，实际只派 1 架，不能当成 3 架都去。
+  const total = marks.length === 1 ? uavCountInText(text) : null;
+  const single = unique.length === 1 && total !== null && total >= 2 ? total : null;
+
+  return unique.map((place) => {
+    const group = groups.get(place);
+    if (group !== undefined) return { place, count: group, explicit: true };
+    if (single !== null) return { place, count: single, explicit: true };
+    return { place, count: 1, explicit: false };
+  });
 }
 
 export interface CraftSlot {

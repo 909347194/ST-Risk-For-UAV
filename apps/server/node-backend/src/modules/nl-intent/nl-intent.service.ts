@@ -21,12 +21,12 @@ import {
 import { PoiRepo, corePlace, normPlace, type PoiHit } from './repositories/poi.repo';
 import { TaskRepo } from './repositories/task.repo';
 import {
-  groupCountsInText,
   normalizeCraft,
   pairCost,
   pickFleet,
   pickFleetByCapability,
   pickFleetByCoverage,
+  placeQuotasInText,
   splitCraftsByText,
   uavCountInText,
 } from './craft-plan';
@@ -365,54 +365,96 @@ export class NlIntentService {
     }
 
     // 有地名没落地 → 补齐候选建议后整单拒绝，并把完整任务点清单交回去给前端弹框
-    // ── 4.5 「N 架去 X」按原文补齐 ─────────────────────────
-    // 模型经常把「五架去大昭寺，另外五架去八廓街」压成每个地点一个任务，
-    // 10 架最后只派出 2 架（同一句话实测 3 次里 2 次如此）。这里按原文补齐：
-    // 点名的地点给足 N 个任务点，每个点各占一架（craft 号顺延，id 走 nextTaskId 派生）。
-    const groupCounts = groupCountsInText(instruction, tasks.map((t) => t.place ?? ''));
-    if (groupCounts.length > 0) {
-      const want = new Map(groupCounts.map((g) => [g.place, g.count]));
-      const existing = new Map<string, ParsedTask[]>();
+    // ── 4.5 任务点数按原文校准（补齐 + 收敛）─────────────────
+    // 模型在这一步两头都会错，而且同一句式奇偶机数表现不一样（实测）：
+    //   「派十架…五架去大昭寺，另外五架去八廓街」→ 压成 2 个任务（要补齐到 10）
+    //   「派五架去大昭寺、八廓街」→ 自己拆成 5+5 共 10 个任务（要收敛回 2）
+    // 所以以原文为准双向校准：原文点名了某地点几架就按点名值（多了收、少了补，每点一架）；
+    // 没点名就是 1 对 1 —— 同一地点的重复点收掉，交给分配器。
+    const quotas = placeQuotasInText(instruction, tasks.map((t) => t.place ?? ''));
+    if (quotas.length > 0) {
+      const quotaOf = new Map(quotas.map((q) => [q.place, q]));
+      const byPlace = new Map<string, ParsedTask[]>();
       for (const task of tasks) {
-        if (!task.place || !want.has(task.place)) continue;
-        const list = existing.get(task.place) ?? [];
+        if (!task.place || !quotaOf.has(task.place)) continue;
+        const list = byPlace.get(task.place) ?? [];
         list.push(task);
-        existing.set(task.place, list);
+        byPlace.set(task.place, list);
       }
 
       const before = tasks.length;
       // 新架号从已有最大架号之后起跳，避免和模型已给的分组撞号
       let craftSeq = Math.max(0, ...tasks.map((t) => t.craft ?? 0));
       const emitted = new Set<string>();
-      const expanded: ParsedTask[] = [];
+      const calibrated: ParsedTask[] = [];
+      const expandedNotes: string[] = [];
+      const collapsedNotes: string[] = [];
+
       for (const task of tasks) {
         const place = task.place;
-        if (!place || !existing.has(place)) {
-          expanded.push(task);
+        if (!place || !byPlace.has(place)) {
+          calibrated.push(task);
           continue;
         }
         if (emitted.has(place)) continue;
         emitted.add(place);
 
-        const have = existing.get(place) as ParsedTask[];
-        const need = Math.max(want.get(place) ?? 0, have.length);
+        const quota = quotaOf.get(place) as { count: number; explicit: boolean };
+        const have = byPlace.get(place) as ParsedTask[];
+
+        if (!quota.explicit) {
+          // 没明确指派 → 1 对 1：模型自己拆出来的**同一个点**的副本收掉。
+          // 判重口径 = 同地点 + 同坐标 + 同载荷；坐标不同的点是真不同的点，不动。
+          const kept: ParsedTask[] = [];
+          let dropped = 0;
+          for (const item of have) {
+            const dup = kept.some(
+              (k) =>
+                Math.abs(k.position.x - item.position.x) < 1e-6 &&
+                Math.abs(k.position.y - item.position.y) < 1e-6 &&
+                (k.payload_weight ?? 0) === (item.payload_weight ?? 0),
+            );
+            if (dup) dropped += 1;
+            else kept.push(item);
+          }
+          if (dropped > 0) {
+            // 模型自己拆的分组不算用户指派，清掉 craft 让它退回分配器
+            collapsedNotes.push(`${place} ${have.length} → ${kept.length} 个点`);
+            calibrated.push(...kept.map((t) => ({ ...t, craft: null })));
+          } else {
+            calibrated.push(...have);
+          }
+          continue;
+        }
+
+        // 明确点名 N 架去这个地点：多了收、少了补，每个点各占一架
+        const need = quota.count;
         for (let k = 0; k < need; k += 1) {
           const base = have[Math.min(k, have.length - 1)];
           craftSeq += 1;
           // 同一地点要派多架时名字带上架次：否则确认弹框里 5 行「大昭寺」分不清谁是谁
-          const name = need > 1 ? `${base.name}（第 ${k + 1} 架）` : base.name;
-          expanded.push(
+          const name = `${base.name}（第 ${k + 1} 架）`;
+          calibrated.push(
             k < have.length
               ? { ...base, name, craft: craftSeq }
               : { ...base, id: nextTaskId(place, base.position, usedIds), name, craft: craftSeq },
           );
         }
+        if (have.length !== need) expandedNotes.push(`${place} ${have.length} → ${need} 个点`);
       }
-      tasks.splice(0, tasks.length, ...expanded);
-      warnings.push(
-        `按原文补齐分组：${groupCounts.map((g) => `${g.place} × ${g.count} 架`).join('、')}` +
-          `（任务点 ${before} → ${tasks.length} 个，每架一趟）`,
-      );
+
+      tasks.splice(0, tasks.length, ...calibrated);
+      if (expandedNotes.length > 0) {
+        warnings.push(
+          `按原文指派校准：${expandedNotes.join('、')}（任务点 ${before} → ${tasks.length} 个，每架一趟）`,
+        );
+      }
+      if (collapsedNotes.length > 0) {
+        warnings.push(
+          `没有点名每个地点几架，按 1 对 1 处理：${collapsedNotes.join('、')}` +
+            `（任务点 ${before} → ${tasks.length} 个）`,
+        );
+      }
     }
 
     if (unresolved.length > 0) {
