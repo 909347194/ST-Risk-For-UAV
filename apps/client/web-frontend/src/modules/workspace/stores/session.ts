@@ -144,6 +144,33 @@ export const useSessionStore = defineStore('workspace-session', () => {
     await refresh();
   }
 
+  /** 手动改名：工程标题是首句截断的，一堆「派三架无人机去…」根本分不清 */
+  async function rename(id: string, text: string) {
+    const clean = text.trim().replace(/\s+/g, ' ').slice(0, 40);
+    if (!clean) return;
+    const meta = spaces.value.find((s) => s.id === id) ?? (current.value?.id === id ? current.value : null);
+    if (!meta) return;
+    const next = { ...meta, title: clean, updatedAt: new Date().toISOString() };
+    if (current.value?.id === id) current.value = next;
+    await spaceApi.save(id, 'meta.json', next).catch(() => undefined);
+    await refresh();
+  }
+
+  /**
+   * 删除工程：连同它的对话 / 航线一起删。
+   * 删的正好是当前工程时自动切到列表里下一个（一个都不剩就新建），
+   * 返回 true 表示当前工程变了，调用方需要重置界面状态。
+   */
+  async function remove(id: string): Promise<boolean> {
+    const wasCurrent = current.value?.id === id;
+    await spaceApi.remove(id);
+    await refresh();
+    if (!wasCurrent) return false;
+    if (spaces.value.length > 0) await open(spaces.value[0].id);
+    else await create();
+    return true;
+  }
+
   async function saveState(state: Record<string, unknown>, spaceId?: string | null) {
     const target = spaceId ?? current.value?.id ?? null;
     if (!target) return;
@@ -184,6 +211,8 @@ export const useSessionStore = defineStore('workspace-session', () => {
     open,
     pushMessage,
     updateTitle,
+    rename,
+    remove,
     saveState,
     saveRoute,
     log,

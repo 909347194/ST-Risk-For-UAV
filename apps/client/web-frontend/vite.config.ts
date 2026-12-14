@@ -9,6 +9,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -233,6 +234,29 @@ async function handleSpaceApi(req: IncomingMessage, res: ServerResponse): Promis
     if (payload.append) appendFileSync(target, content, 'utf8');
     else writeFileSync(target, content, 'utf8');
     touchMeta(id, file === 'meta.json' ? (JSON.parse(content) as Record<string, unknown>) : {});
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+
+  if (path === '/__space/delete' && req.method === 'POST') {
+    const raw = await readBody(req);
+    let id = '';
+    try {
+      id = String((JSON.parse(raw || '{}') as { id?: string }).id ?? '');
+    } catch {
+      /* 交给下面的 id 校验 */
+    }
+    if (!ID_RE.test(id)) {
+      sendJson(res, 400, { message: '工程 id 非法' });
+      return true;
+    }
+    const dir = spaceDir(id);
+    // 只允许删 spaces/ 下的 <id>.uav，id 已过白名单正则，目录名是拼出来的
+    if (!existsSync(dir)) {
+      sendJson(res, 404, { message: '工程不存在' });
+      return true;
+    }
+    rmSync(dir, { recursive: true, force: true });
     sendJson(res, 200, { ok: true });
     return true;
   }

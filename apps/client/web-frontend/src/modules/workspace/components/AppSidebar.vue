@@ -29,22 +29,54 @@
       <span class="label">对话工程</span>
       <span class="label-count">{{ session.spaces.length }}</span>
     </div>
+    <!-- 标题是首句截断的，不搜根本找不到想要的那个工程 -->
+    <input
+      v-model="query"
+      class="input search"
+      type="search"
+      placeholder="搜索工程标题"
+      @keydown.esc.prevent="query = ''"
+    />
     <div class="space-list scroll-y">
-      <button
-        v-for="space in session.spaces"
+      <div
+        v-for="space in filteredSpaces"
         :key="space.id"
         class="space-item"
         :class="{ active: space.id === session.current?.id }"
         :title="`${space.title} · ${timeAgo(space.updatedAt)}`"
         @click="openSpace(space.id)"
       >
-        <span class="avatar">{{ firstChar(space.title) }}</span>
+        <span class="avatar" :style="{ background: avatarColor(space.id) }">{{ avatarChar(space.title) }}</span>
         <div class="space-main">
-          <span class="space-title ellipsis">{{ space.title }}</span>
-          <span class="space-time">{{ timeAgo(space.updatedAt) }}</span>
+          <input
+            v-if="renamingId === space.id"
+            v-model="renameText"
+            class="input rename"
+            @click.stop
+            @keydown.enter.prevent="commitRename(space.id)"
+            @keydown.esc.prevent="cancelRename"
+            @blur="commitRename(space.id)"
+          />
+          <template v-else>
+            <span class="space-title ellipsis" @dblclick.stop="startRename(space)">{{ space.title }}</span>
+            <span class="space-time">{{ timeAgo(space.updatedAt) }}</span>
+          </template>
         </div>
-      </button>
+        <span class="space-actions" @click.stop>
+          <template v-if="pendingDeleteId === space.id">
+            <button class="mini danger" @click="removeSpace(space.id)">确认删除</button>
+            <button class="mini" @click="pendingDeleteId = null">取消</button>
+          </template>
+          <template v-else>
+            <button class="mini" title="重命名" @click="startRename(space)">改名</button>
+            <button class="mini" title="删除这个工程（连同对话与航线）" @click="pendingDeleteId = space.id">
+              删除
+            </button>
+          </template>
+        </span>
+      </div>
       <div v-if="session.spaces.length === 0" class="space-empty label">还没有工程</div>
+      <div v-else-if="filteredSpaces.length === 0" class="space-empty label">没有匹配的工程</div>
     </div>
 
     <template v-if="mission.tasks.length > 0">
@@ -92,10 +124,12 @@
 </template>
 
 <script setup lang="ts">
+import { computed, ref } from 'vue';
 import { useSessionStore } from '../stores/session';
 import { useFleetStore } from '../stores/fleet';
 import { useMissionStore, type MissionTask } from '../stores/mission';
 import { fmtDistance } from '../lib/format';
+import type { SpaceMeta } from '@/api/types';
 
 defineProps<{ open: boolean }>();
 const emit = defineEmits<{ select: []; created: []; toggle: [] }>();
@@ -115,8 +149,63 @@ function timeAgo(iso: string): string {
   return `${Math.floor(hour / 24)} 天前`;
 }
 
-function firstChar(title: string): string {
-  return (title || '工').trim().slice(0, 1);
+/**
+ * 折叠态头像：标题都是「派三架无人机去大昭寺…」这类开头，首字几乎没区分度。
+ * 把开头的动词 / 架数 / 「无人机去」这类填充词跳掉，取到地名那一个字，
+ * 再配一个按 id 散列的底色——「大 / 八 / 罗 / 布 / 仙」比「派 / 从 / 帮」好认得多。
+ */
+const LEADING_NOISE =
+  /^(?:[派从帮去让给把用为在再对和与及送飞往到]|[一二三四五六七八九十两\d]+\s*架?|[无人]机?|巡航|巡检|分别|依次|物资|公斤|的|、|，|,|\s)+/;
+function avatarChar(title: string): string {
+  const clean = (title || '').trim();
+  const rest = clean.replace(LEADING_NOISE, '').trim();
+  return (rest || clean || '工').slice(0, 1);
+}
+
+function avatarColor(id: string): string {
+  let hash = 0;
+  for (const ch of id) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  return `var(--series-${(hash % 8) + 1})`;
+}
+
+const query = ref('');
+const filteredSpaces = computed(() => {
+  const q = query.value.trim().toLowerCase();
+  if (!q) return session.spaces;
+  return session.spaces.filter((s) => s.title.toLowerCase().includes(q));
+});
+
+const renamingId = ref<string | null>(null);
+const renameText = ref('');
+const pendingDeleteId = ref<string | null>(null);
+
+function startRename(space: SpaceMeta) {
+  pendingDeleteId.value = null;
+  renamingId.value = space.id;
+  renameText.value = space.title;
+}
+
+function cancelRename() {
+  renamingId.value = null;
+  renameText.value = '';
+}
+
+async function commitRename(id: string) {
+  if (renamingId.value !== id) return;
+  const next = renameText.value;
+  cancelRename();
+  if (next.trim()) await session.rename(id, next);
+}
+
+async function removeSpace(id: string) {
+  pendingDeleteId.value = null;
+  if (renamingId.value === id) cancelRename();
+  const switched = await session.remove(id);
+  // 删的正好是当前工程：界面状态跟着切到新的当前工程
+  if (switched) {
+    await applyCurrent();
+    emit('select');
+  }
 }
 
 /** 任务卡上显示的距离：单机巡回看整条航线，单段看 plan */
@@ -146,14 +235,19 @@ async function createSpace() {
 
 async function openSpace(id: string) {
   if (id === session.current?.id) return;
-  const data = await session.open(id);
+  await session.open(id);
+  await applyCurrent();
+  emit('select');
+}
+
+/** 把界面状态对齐到「当前工程」：任务 / 航线 / 机型都跟着换 */
+async function applyCurrent() {
   mission.clearAll();
-  mission.restore(data.state as Record<string, unknown>);
-  const modelId = (data.state as { modelId?: string }).modelId;
+  mission.restore(session.loadedState as Record<string, unknown>);
+  const modelId = (session.loadedState as { modelId?: string }).modelId;
   if (modelId && fleet.models.some((m) => m.id === modelId)) {
     await fleet.selectModel(modelId);
   }
-  emit('select');
 }
 
 /** 点任务：高亮这条任务的航线；默认其余航线仍可见（可在「全部航线 / 仅当前」切换）。
@@ -347,14 +441,61 @@ function swatchColor(id: string): string {
   flex: 0 0 auto;
   border-radius: var(--r-sm);
   background: var(--panel-sunken);
-  color: var(--text-2);
+  color: #fff;
   font-size: var(--fs-xs);
   display: grid;
   place-items: center;
 }
-.space-item.active .avatar {
-  background: var(--brand);
-  color: #fff;
+/* 侧栏折叠时只剩头像：按 id 散列上色，一眼能分出是哪个工程 */
+.space-actions {
+  flex: 0 0 auto;
+  display: none;
+  align-items: center;
+  gap: 4px;
+}
+.space-item:hover .space-actions {
+  display: flex;
+}
+.space-item:hover .space-time {
+  display: none;
+}
+.mini {
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--panel);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.mini:hover {
+  border-color: var(--brand-line);
+  color: var(--brand);
+}
+.mini.danger {
+  border-color: var(--danger-line);
+  color: var(--danger-text);
+  background: var(--danger-soft);
+}
+.mini.danger:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.search {
+  margin: 0 8px 6px;
+  width: calc(100% - 16px);
+  height: 26px;
+  font-size: var(--fs-xs);
+}
+.sidebar.collapsed .search,
+.sidebar.collapsed .space-actions {
+  display: none;
+}
+.rename {
+  height: 24px;
+  font-size: var(--fs-sm);
+  padding: 0 6px;
 }
 .space-main {
   flex: 1;

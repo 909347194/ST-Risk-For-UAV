@@ -62,4 +62,14 @@ export const spaceApi = {
     const line = JSON.stringify({ ...event, space: id, ts: new Date().toISOString() }) + '\n';
     await this.save(id, 'events.jsonl', line, true);
   },
+
+  /** 删除整个工程目录（meta / messages / state / routes 一起删） */
+  async remove(id: string) {
+    const res = await fetch(`${BASE}/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    });
+    await json<{ ok: boolean }>(res);
+  },
 };
