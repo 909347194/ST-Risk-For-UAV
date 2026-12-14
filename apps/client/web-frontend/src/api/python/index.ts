@@ -81,18 +81,21 @@ export const pythonApi = {
   },
 
   // ④ 任务分配
-  async allocate(payload: {
-    uavs: Uav[];
-    tasks: TaskPayload[];
-    algorithm?: string;
-    params?: Record<string, unknown> | null;
-    stations?: Array<{ id: string; position: { x: number; y: number; z: number }; power: number; slots: number }>;
-    sigma?: number;
-    energy_strategy?: string;
-    /** 点名的每架机都必须出一趟（cw/de 会把多点串给同机、让其它机闲置） */
-    require_all_uavs?: boolean;
-  }) {
-    const { data } = await http.post<AllocationResult>('/tasks/allocate', payload);
+  async allocate(
+    payload: {
+      uavs: Uav[];
+      tasks: TaskPayload[];
+      algorithm?: string;
+      params?: Record<string, unknown> | null;
+      stations?: Array<{ id: string; position: { x: number; y: number; z: number }; power: number; slots: number }>;
+      sigma?: number;
+      energy_strategy?: string;
+      /** 点名的每架机都必须出一趟（cw/de 会把多点串给同机、让其它机闲置） */
+      require_all_uavs?: boolean;
+    },
+    signal?: AbortSignal,
+  ) {
+    const { data } = await http.post<AllocationResult>('/tasks/allocate', payload, { signal });
     return data;
   },
   async listAllocationAlgorithms() {

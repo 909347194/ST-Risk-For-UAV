@@ -93,6 +93,15 @@
         ></textarea>
         <div class="composer-foot">
           <span class="hint">Enter 发送 · Shift+Enter 换行</span>
+          <!-- 长任务（实测 18–63 s）给一个出口：干等最容易让人以为卡死 -->
+          <button
+            v-if="mission.canCancel"
+            class="btn sm cancel"
+            title="中断当前这次规划 / 分配，不保留半成品"
+            @click="mission.cancelRunning()"
+          >
+            取消
+          </button>
           <button class="btn primary sm send" :disabled="mission.chatBusy || !input.trim()" @click="send">
             发送
           </button>
@@ -896,5 +905,15 @@ function sendExample(text: string) {
 }
 .send {
   padding: 0 14px;
+}
+.cancel {
+  padding: 0 12px;
+  border-color: var(--danger-line);
+  color: var(--danger-text);
+  background: var(--danger-soft);
+}
+.cancel:hover {
+  border-color: var(--danger);
+  color: var(--danger);
 }
 </style>

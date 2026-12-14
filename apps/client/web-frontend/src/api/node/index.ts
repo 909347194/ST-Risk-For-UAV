@@ -68,13 +68,13 @@ export const nodeApi = {
       .then((r) => r.data);
   },
 
-  plan(params: PlanParams) {
-    return http.post<PlanResult>('/airspace/plan', params).then((r) => r.data);
+  plan(params: PlanParams, signal?: AbortSignal) {
+    return http.post<PlanResult>('/airspace/plan', params, { signal }).then((r) => r.data);
   },
 
   /** 一架机依次飞多个点（可选返航）—— 单机巡回的唯一正确入口 */
-  planRoute(params: PlanRouteParams) {
-    return http.post<PlanRouteResult>('/airspace/plan-route', params).then((r) => r.data);
+  planRoute(params: PlanRouteParams, signal?: AbortSignal) {
+    return http.post<PlanRouteResult>('/airspace/plan-route', params, { signal }).then((r) => r.data);
   },
 
   /**
@@ -95,17 +95,23 @@ export const nodeApi = {
         /** 用户在弹框里确认/改过的载荷（kg） */
         payload_weight?: number;
       }>;
+      /** 用户点「取消」时中断这次解析 */
+      signal?: AbortSignal;
     } = {},
   ) {
     return http
-      .post<ParseResult>('/nl/parse', {
-        instruction,
-        execute: options.execute ?? false,
-        ...(options.algorithm ? { algorithm: options.algorithm } : {}),
-        ...(options.locations && options.locations.length > 0
-          ? { locations: options.locations }
-          : {}),
-      })
+      .post<ParseResult>(
+        '/nl/parse',
+        {
+          instruction,
+          execute: options.execute ?? false,
+          ...(options.algorithm ? { algorithm: options.algorithm } : {}),
+          ...(options.locations && options.locations.length > 0
+            ? { locations: options.locations }
+            : {}),
+        },
+        { signal: options.signal },
+      )
       .then((r) => r.data);
   },
 };

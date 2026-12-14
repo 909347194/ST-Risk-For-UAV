@@ -347,6 +347,68 @@ export const useMissionStore = defineStore('workspace-mission', () => {
   }
 
   /**
+   * 长任务取消。
+   *
+   * 派单实测要 18–63 秒（五机五点 63 s、单机四点串飞 56 s），以前只能干等。
+   * 这里给每个长请求挂一个 AbortSignal：用户点「取消」就 abort，
+   * 请求立刻失败、各流程在 catch 里识别出是取消而不是错误，不留半成品任务卡。
+   */
+  let opCtl: AbortController | null = null;
+
+  /** 取当前这次长任务的 signal；上一次被取消过就换一个新的 */
+  function opSignal(): AbortSignal {
+    if (!opCtl || opCtl.signal.aborted) opCtl = new AbortController();
+    return opCtl.signal;
+  }
+
+  function isAborted(err: unknown): boolean {
+    const e = err as { name?: string; code?: string; aborted?: boolean };
+    return (
+      e?.name === 'AbortedError' ||
+      e?.name === 'CanceledError' ||
+      e?.code === 'ERR_CANCELED' ||
+      e?.aborted === true
+    );
+  }
+
+  function abortedError(): Error {
+    const err = new Error('已取消');
+    err.name = 'AbortedError';
+    return err;
+  }
+
+  /** 是否有长任务在跑（界面据此显示「取消」按钮） */
+  const canCancel = computed(
+    () =>
+      chatBusy.value ||
+      busy.value === 'plan' ||
+      busy.value === 'allocate' ||
+      busy.value === 'parse' ||
+      // 弹框确认后的规划阶段 busy 是空的，只有进度条在跑
+      planProgress.value !== null,
+  );
+
+  /** 用户点「取消」：中断当前这次长任务 */
+  function cancelRunning(): void {
+    if (!opCtl || opCtl.signal.aborted) return;
+    opCtl.abort();
+    opCtl = null;
+  }
+
+  /** 取消后回到这次操作开始前的样子：不留半成品任务卡 / 航线 */
+  function rollbackTo(taskCount: number, pointCount: number): void {
+    tasks.value = tasks.value.slice(0, taskCount);
+    taskPoints.value = taskPoints.value.slice(0, pointCount);
+    allocation.value = null;
+    const last = tasks.value[tasks.value.length - 1];
+    activeTaskId.value = last?.id ?? null;
+    plan.value = last?.plan ?? null;
+    routeVersion.value += 1;
+    planProgress.value = null;
+    busy.value = '';
+  }
+
+  /**
    * 异步操作的空间守卫。
    *
    * 规划 / 分配要跑好几秒，这期间用户完全可能切到另一个对话。await 回来时如果
@@ -492,6 +554,11 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       await session.log({ action: '航线规划', status: 'ok', detail: `${task.title} 补算航线` });
       await persist();
     } catch (err) {
+      // 补算被取消：任务卡回到「还没算」，不是失败
+      if (isAborted(err)) {
+        task.status = 'pending';
+        return;
+      }
       task.status = 'failed';
       const message = errorText(err);
       session.pushMessage('assistant', `「${task.title}」的航线没规划出来：${message}`, 'error');
@@ -782,12 +849,20 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     const alt = clampAlt(given.length > 0 ? Math.max(...given) : draft.flightAltitude);
 
     let parsed: ParseResult;
+    const taskCount = tasks.value.length;
+    const pointCount = taskPoints.value.length;
     try {
       const locations = clarifyLocations(rows);
       parsed = clarify.parsed
         ? patchParsed(clarify.parsed, locations)
-        : await nodeApi.parseInstruction(instruction, { locations });
+        : await nodeApi.parseInstruction(instruction, { locations, signal: opSignal() });
     } catch (err) {
+      if (isAborted(err)) {
+        clarify.submitting = false;
+        busy.value = '';
+        clarify.error = '已取消';
+        return;
+      }
       // 补完还有没落地的点（模型这次识别的任务变多了等）：把新清单再摆回来
       const again = parseClarifyPayload(err);
       if (again) {
@@ -837,6 +912,13 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     try {
       await dispatchFlow(instruction, parsed, alt);
     } catch (err) {
+      if (isAborted(err)) {
+        if (guard.isCurrent()) {
+          rollbackTo(taskCount, pointCount);
+          session.pushMessage('assistant', '已取消：这次没有生成任何航线。', 'info');
+        }
+        return;
+      }
       const message = errorText(err);
       session.pushMessage('assistant', message, 'error', undefined, guard.isCurrent() ? undefined : guard.id);
       if (guard.isCurrent()) setLastAction('任务执行', 'fail', message);
@@ -915,7 +997,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         searchMargin: draft.searchMargin,
         algorithm: draft.algorithm,
         speed,
-      }).then(
+      }, opSignal()).then(
         (r) => { markPlanDone(0, true); return r; },
         (err) => { markPlanDone(0, false); throw err; },
       );
@@ -975,6 +1057,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       }
       return result;
     } catch (err) {
+      // 取消不是失败：不记失败日志、不弹错误，交给上层统一回滚
+      if (isAborted(err)) throw abortedError();
       const message = errorText(err);
       if (guard.isCurrent()) setLastAction('航线规划', 'fail', message);
       await session.log({ action: '航线规划', status: 'fail', detail: message }, guard.id);
@@ -1003,14 +1087,17 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     const guard = spaceGuard();
     busy.value = 'allocate';
     try {
-      const result = await pythonApi.allocate({
-        uavs: req.uavs,
-        tasks: req.tasks,
-        algorithm: req.algorithm ?? draft.allocationAlgorithm,
-        stations: req.stations ?? [],
-        energy_strategy: req.energy_strategy ?? 'none',
-        require_all_uavs: req.require_all_uavs ?? false,
-      });
+      const result = await pythonApi.allocate(
+        {
+          uavs: req.uavs,
+          tasks: req.tasks,
+          algorithm: req.algorithm ?? draft.allocationAlgorithm,
+          stations: req.stations ?? [],
+          energy_strategy: req.energy_strategy ?? 'none',
+          require_all_uavs: req.require_all_uavs ?? false,
+        },
+        opSignal(),
+      );
       const detail = `${result.allocations.length} 条分配 · ${result.unassigned_tasks.length} 个未分配 · ${result.algorithm_used}`;
       if (!guard.isCurrent()) {
         // 切到别的对话了：分配结果不写当前界面，只记到原对话
@@ -1023,6 +1110,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       await persist();
       return result;
     } catch (err) {
+      if (isAborted(err)) throw abortedError();
       const message = errorText(err);
       if (guard.isCurrent()) setLastAction('任务分配', 'fail', message);
       await session.log({ action: '任务分配', status: 'fail', detail: message }, guard.id);
@@ -1160,9 +1248,12 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     chatBusy.value = true;
     busy.value = 'parse';
     const guard = spaceGuard();
+    // 取消后要回到这次操作开始前的样子，先记下任务卡 / 任务点数量
+    const taskCount = tasks.value.length;
+    const pointCount = taskPoints.value.length;
     try {
       // 先解析一次：三条流都要用它，单机巡回也要靠它判定
-      const parsed = await nodeApi.parseInstruction(content);
+      const parsed = await nodeApi.parseInstruction(content, { signal: opSignal() });
       // 解析期间切走了：别把结果塞进新对话，只把提示写回原对话
       if (!guard.isCurrent()) {
         session.pushMessage(
@@ -1179,6 +1270,14 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       await handleParsed(content, parsed);
     } catch (err) {
       busy.value = '';
+      // 用户点了取消：不是失败，回滚半成品并明确告诉他这次什么都没生成
+      if (isAborted(err)) {
+        if (guard.isCurrent()) {
+          rollbackTo(taskCount, pointCount);
+          session.pushMessage('assistant', '已取消：这次没有生成任何航线。', 'info');
+        }
+        return;
+      }
       // 地名没落地：不是失败，而是「信息不全」——弹框让用户补位置（高度可留空自动）
       const payload = parseClarifyPayload(err);
       if (!guard.isCurrent()) {
@@ -1493,7 +1592,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         searchMargin: draft.searchMargin,
         algorithm: draft.algorithm,
         speed: assignee.speed || draft.speed,
-      });
+      }, opSignal());
 
       const route = toMissionRoute(result, stops);
 
@@ -1580,6 +1679,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         },
       );
     } catch (err) {
+      if (isAborted(err)) throw abortedError();
       const message = errorText(err);
       if (guard.isCurrent()) setLastAction('航线规划', 'fail', message);
       await session.log({ action: '航线规划', status: 'fail', detail: message }, guard.id);
@@ -1673,7 +1773,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
           searchMargin: draft.searchMargin,
           algorithm: draft.algorithm,
           speed: fleet.uavs.find((u) => u.id === assigneeId)?.speed || draft.speed,
-        }).then(
+        }, opSignal()).then(
           (r) => { markPlanDone(ci, true); return r; },
           (err) => { markPlanDone(ci, false); throw err; },
         );
@@ -1779,6 +1879,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         },
       );
     } catch (err) {
+      if (isAborted(err)) throw abortedError();
       const message = errorText(err);
       if (guard.isCurrent()) setLastAction('航线规划', 'fail', message);
       await session.log({ action: '航线规划', status: 'fail', detail: message }, guard.id);
@@ -1938,7 +2039,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
           searchMargin: draft.searchMargin,
           algorithm: draft.algorithm,
           speed: fleet.uavs.find((u) => u.id === s.uav_id)?.speed || draft.speed,
-        });
+        }, opSignal());
         const route = toMissionRoute(res, stops);
         markPlanDone(i, true);
         created.push(
@@ -1961,6 +2062,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
           `${s.uav_id} → ${items.map((x) => x.task.name).join(' → ')} → 返航｜${fmtDistance(route.totalDistance)} · ${route.waypointCount} 航点`,
         );
       } catch (err) {
+        // 取消：直接抛出去，由上层统一回滚——不能记成"这一架未规划"
+        if (isAborted(err)) throw abortedError();
         markPlanDone(i, false);
         failures.push(`${s.uav_id} → ${items.map((x) => x.task.name).join(' → ')}：${errorText(err)}`);
         created.push(
@@ -2145,6 +2248,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     picking,
     busy,
     chatBusy,
+    canCancel,
+    cancelRunning,
     planProgress,
     lastAction,
     routeVersion,
