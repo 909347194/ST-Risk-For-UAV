@@ -451,7 +451,7 @@ export class NlIntentService {
       allGrouped && mentioned !== null && mentioned > 1 && grouped.size < mentioned;
     if (groupingShort) {
       warnings.push(
-        `你说 ${mentioned} 架，但只识别出 ${grouped.size} 架的分工 —— 已按 ${fleetSize} 架交给分配器分车；` +
+        `你说 ${mentioned} 架，但只识别出 ${grouped.size} 架的分工 —— 已按 ${fleetSize} 架交给分配器选机；` +
           '要锁定到具体某架请说「第 1 架去 A、第 2 架去 B」',
       );
     }
@@ -550,16 +550,16 @@ export class NlIntentService {
     if (singleCraftTour) {
       warnings.push(
         `按单机多点巡回处理：1 架无人机依次飞 ${tasks.length} 个点` +
-          `${returnHome ? '，末尾自动补返航段' : '，不返航'}（不再按多机分车）`,
+          `${returnHome ? '，末尾自动补返航段' : '，不返航'}（不拆成多架）`,
       );
     } else if (crafts.length >= 2) {
       warnings.push(
         `按你的指派分成 ${crafts.length} 架：` +
           crafts.map((c) => `${c.uavId} → ${c.tasks.map((t) => t.name).join('、')}`).join('；') +
-          '（锁定到机，不再交给分车算法）',
+          '（锁定到机，不再交给选机算法）',
       );
     } else if (mentioned !== null && mentioned > 1 && !preciseAssignment && tasks.length > 0) {
-      warnings.push(`点名 ${mentioned} 架但没说每个点归谁，已按 ${fleetSize} 架交给分配器分车`);
+      warnings.push(`点名 ${mentioned} 架但没说每个点归谁，已按 ${fleetSize} 架交给分配器选机`);
     }
     if (preciseAssignment && crafts.length < fleetSize) {
       warnings.push(`${fleetSize - crafts.length} 架没有分到任务（你只安排了其中 ${crafts.length} 架）`);
@@ -656,7 +656,7 @@ export class NlIntentService {
     if (options.execute) {
       if (tourMode) {
         warnings.push(
-          '按架锁定的任务不调分配器（会被重新分车）：航线请走 /airspace/plan-route，每架一条',
+          '按架锁定的任务不调分配器（会被重新选机）：航线请走 /airspace/plan-route，每架一条',
         );
       } else if (picked.length === 0 || tasks.length === 0) {
         warnings.push('execute 已跳过：uavs 或 tasks 为空，Python 会直接 422');
@@ -669,7 +669,7 @@ export class NlIntentService {
           unassigned_tasks: [],
           algorithm_used: 'locked',
         };
-        warnings.push('已按你的指派锁定 uav → 任务，本次没有调用分车算法');
+        warnings.push('已按你的指派锁定 uav → 任务，本次没有调用选机算法');
       } else {
         result.allocation = await this.pythonClient.allocateTasks(
           request as unknown as Record<string, unknown>,
