@@ -85,13 +85,57 @@ export function splitCraftsByText(text: string, places: string[]): number[] | nu
   return new Set(crafts).size >= 2 ? crafts : null;
 }
 
+export interface GroupCount {
+  /** 分组里点名的地名（原文原词） */
+  place: string;
+  /** 这个地点要点名派几架 */
+  count: number;
+}
+
+/** 紧挨在「N 架」前面的派单动词：带它的那个「N 架」是**总机数**，不是某一组的架数 */
+const DISPATCH_BEFORE = /(?:派|让|用|调|安排|出动|再派|另派|派出)\s*了?\s*$/;
+
+/**
+ * 「N 架去 X」：把**分组里点名的架数**抠出来。
+ *
+ * 模型经常把「五架去大昭寺，另外五架去八廓街」压成每个地点一个任务，10 架最后只派出
+ * 2 架（实测同一句话 3 次解析里 2 次都是这样）。这里按原文补齐：每个「N 架」管到下一个
+ * 「N 架」之前的地名；这一段里**只出现一个地名**且 N ≥ 2 时，认为这个地点要点名 N 架。
+ *
+ * 第一个「N 架」如果紧跟在「派/让/用」后面，它是总机数（「派十架无人机去 A、B」），
+ * 不参与分组 —— 否则「派两架去大昭寺」会被展开成 2 个任务点。
+ * 段里出现多个地名（「三架依次去 A、B、C」）也不展开，那是巡回而不是并行。
+ */
+export function groupCountsInText(text: string, places: string[]): GroupCount[] {
+  const marks = [...text.matchAll(/(\d+|[零一二两三四五六七八九十]{1,3})\s*(?:架|台)/g)];
+  const unique = [...new Set(places.filter((p) => p && p.length > 0))];
+  if (marks.length === 0 || unique.length === 0) return [];
+
+  const out: GroupCount[] = [];
+  marks.forEach((mark, i) => {
+    const index = mark.index ?? 0;
+    if (i === 0 && DISPATCH_BEFORE.test(text.slice(Math.max(0, index - 6), index))) return;
+    const count = parseCount(mark[1]);
+    if (count === null || count < 2) return;
+
+    const segment = text.slice(index + mark[0].length, marks[i + 1]?.index ?? text.length);
+    const hit = unique.filter((p) => segment.includes(p));
+    if (hit.length !== 1) return;
+
+    // 同一地点被多个分组提到时以最后一次为准（「…五架去大昭寺，另外三架也去大昭寺」）
+    const at = out.findIndex((g) => g.place === hit[0]);
+    if (at >= 0) out[at] = { place: hit[0], count };
+    else out.push({ place: hit[0], count });
+  });
+  return out;
+}
+
 export interface CraftSlot {
   /** 1 起的架号 */
   craft: number;
   /** 这一架的第一个任务点，用来挑离得最近的机 */
   anchor: { x: number; y: number };
 }
-
 export interface FleetPick {
   /** 实际参与本次任务的无人机（最多 size 架） */
   picked: UavRow[];

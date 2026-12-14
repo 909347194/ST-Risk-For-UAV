@@ -100,3 +100,21 @@ export const NL_INTENT_SYSTEM_PROMPT = `你是一个无人机任务分配场景�
 
 用户："你好"
 → scenario: 全 null；tasks: []；field_evidence: {}`;
+
+export const NL_INTENT_GROUP_PROMPT = `
+# 补充规则：N 架去同一个点（**漏了就会让 10 架只派出 2 架**）
+
+用户说「N 架去 X」时，X 这个地点必须拆成 **N 个任务**，每个任务一个不同的 craft 号。
+绝不能把「五架去大昭寺」压成 1 个任务 —— 后端会当成只有 1 架要去大昭寺。
+
+- 「派十架无人机去大昭寺、八廓街，五架无人机去大昭寺，另外五架去八廓街」
+  → uav_count: 10
+  → tasks: 5 个 {name:"大昭寺任务", place_name:"大昭寺", craft:1..5}，
+           5 个 {name:"八廓街任务", place_name:"八廓街", craft:6..10}
+- 「派三架无人机，两架去大昭寺，一架去八廓街」
+  → uav_count: 3
+  → tasks: 2 个大昭寺（craft 1、2）+ 1 个八廓街（craft 3）
+- 「三架依次去大昭寺、八廓街」是**巡回**（一架飞多点），不要拆：
+  → 2 个任务，craft 都填 1，uav_count: 1
+- 任务名可以相同（都是「大昭寺任务」），后端会按地点 + 架次去重 id。
+`;

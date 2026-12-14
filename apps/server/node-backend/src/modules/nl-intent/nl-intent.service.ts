@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { PythonBackendClient } from '@/clients';
 import { PiAiFactory } from './llm/pi-ai.factory';
 import { getEmitPlanTool } from './llm/scenario.tool';
-import { NL_INTENT_SYSTEM_PROMPT } from './llm/prompt';
+import { NL_INTENT_GROUP_PROMPT, NL_INTENT_SYSTEM_PROMPT } from './llm/prompt';
 import {
   ResourceRepo,
   type StationRow,
@@ -21,6 +21,7 @@ import {
 import { PoiRepo, corePlace, normPlace, type PoiHit } from './repositories/poi.repo';
 import { TaskRepo } from './repositories/task.repo';
 import {
+  groupCountsInText,
   normalizeCraft,
   pairCost,
   pickFleet,
@@ -364,7 +365,70 @@ export class NlIntentService {
     }
 
     // 有地名没落地 → 补齐候选建议后整单拒绝，并把完整任务点清单交回去给前端弹框
+    // ── 4.5 「N 架去 X」按原文补齐 ─────────────────────────
+    // 模型经常把「五架去大昭寺，另外五架去八廓街」压成每个地点一个任务，
+    // 10 架最后只派出 2 架（同一句话实测 3 次里 2 次如此）。这里按原文补齐：
+    // 点名的地点给足 N 个任务点，每个点各占一架（craft 号顺延，id 走 nextTaskId 派生）。
+    const groupCounts = groupCountsInText(instruction, tasks.map((t) => t.place ?? ''));
+    if (groupCounts.length > 0) {
+      const want = new Map(groupCounts.map((g) => [g.place, g.count]));
+      const existing = new Map<string, ParsedTask[]>();
+      for (const task of tasks) {
+        if (!task.place || !want.has(task.place)) continue;
+        const list = existing.get(task.place) ?? [];
+        list.push(task);
+        existing.set(task.place, list);
+      }
+
+      const before = tasks.length;
+      // 新架号从已有最大架号之后起跳，避免和模型已给的分组撞号
+      let craftSeq = Math.max(0, ...tasks.map((t) => t.craft ?? 0));
+      const emitted = new Set<string>();
+      const expanded: ParsedTask[] = [];
+      for (const task of tasks) {
+        const place = task.place;
+        if (!place || !existing.has(place)) {
+          expanded.push(task);
+          continue;
+        }
+        if (emitted.has(place)) continue;
+        emitted.add(place);
+
+        const have = existing.get(place) as ParsedTask[];
+        const need = Math.max(want.get(place) ?? 0, have.length);
+        for (let k = 0; k < need; k += 1) {
+          const base = have[Math.min(k, have.length - 1)];
+          craftSeq += 1;
+          // 同一地点要派多架时名字带上架次：否则确认弹框里 5 行「大昭寺」分不清谁是谁
+          const name = need > 1 ? `${base.name}（第 ${k + 1} 架）` : base.name;
+          expanded.push(
+            k < have.length
+              ? { ...base, name, craft: craftSeq }
+              : { ...base, id: nextTaskId(place, base.position, usedIds), name, craft: craftSeq },
+          );
+        }
+      }
+      tasks.splice(0, tasks.length, ...expanded);
+      warnings.push(
+        `按原文补齐分组：${groupCounts.map((g) => `${g.place} × ${g.count} 架`).join('、')}` +
+          `（任务点 ${before} → ${tasks.length} 个，每架一趟）`,
+      );
+    }
+
     if (unresolved.length > 0) {
+      // 展开会改下标：按展开后的 tasks 重算未落地清单
+      unresolved.splice(
+        0,
+        unresolved.length,
+        ...tasks
+          .map((task, index) => ({ task, index }))
+          .filter(({ task }) => task.coordinateMissing)
+          .map(({ task, index }) => ({
+            index,
+            place: (task.place || task.name || `任务${index + 1}`).trim(),
+            suggestions: [] as string[],
+          })),
+      );
       for (const miss of unresolved) {
         miss.suggestions = await this.poiRepo.suggest(miss.place);
       }
@@ -732,7 +796,7 @@ export class NlIntentService {
       ? `${instruction}\n\n（上一次你没有调用 emit_plan。请立刻调用 emit_plan 工具，不要输出任何文字说明。）`
       : instruction;
     const context = {
-      systemPrompt: NL_INTENT_SYSTEM_PROMPT,
+      systemPrompt: `${NL_INTENT_SYSTEM_PROMPT}\n${NL_INTENT_GROUP_PROMPT}`,
       messages: [{ role: 'user' as const, content, timestamp: Date.now() }],
       tools: [await getEmitPlanTool()],
     };
