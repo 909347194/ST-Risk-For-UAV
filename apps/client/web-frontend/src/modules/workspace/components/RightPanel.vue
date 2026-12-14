@@ -48,7 +48,11 @@
             <div v-if="msg.meta" class="bubble-meta">
               <span v-if="msg.meta.distance !== undefined">{{ fmtDistance(Number(msg.meta.distance)) }}</span>
               <span v-if="msg.meta.duration !== undefined">{{ fmtDuration(Number(msg.meta.duration)) }}</span>
-              <span v-if="msg.meta.waypoints !== undefined">{{ msg.meta.waypoints }} 航点</span>
+              <span v-if="msg.meta.waypoints !== undefined">
+                {{ msg.meta.waypoints }} 航点<template
+                  v-if="msg.meta.distance !== undefined && fmtSpacing(Number(msg.meta.distance), Number(msg.meta.waypoints)) !== '—'"
+                > · 点距 {{ fmtSpacing(Number(msg.meta.distance), Number(msg.meta.waypoints)) }}</template>
+              </span>
               <span v-if="msg.meta.allocations !== undefined">{{ msg.meta.allocations }} 条分配</span>
             </div>
           </div>
@@ -128,6 +132,8 @@
           <div class="metric">
             <span>航点</span>
             <b>{{ mission.routeStats.waypoints }}</b>
+            <!-- 航点数被规划库钉死成"每段 60 个"，光看数字读不出远近；点距才有信息量 -->
+            <em class="metric-sub">点距 {{ fmtSpacing(mission.routeStats.distance, mission.routeStats.waypoints) }}</em>
           </div>
           <div class="metric">
             <span>高度</span>
@@ -239,7 +245,7 @@ import { useSessionStore } from '../stores/session';
 import { useFleetStore } from '../stores/fleet';
 import { useMissionStore } from '../stores/mission';
 import { useUiStore, type PanelTab } from '../stores/ui';
-import { fmtDistance, fmtDuration, fmtTime, statusMeta } from '../lib/format';
+import { fmtDistance, fmtDuration, fmtSpacing, fmtTime, statusMeta } from '../lib/format';
 
 defineProps<{ floating: boolean; open: boolean }>();
 defineEmits<{
@@ -508,6 +514,7 @@ function sendExample(text: string) {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   gap: 6px;
+  align-items: start;
 }
 .metric {
   background: var(--panel-soft);
@@ -526,6 +533,14 @@ function sendExample(text: string) {
 .metric b {
   font-size: var(--fs-sm);
   font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.metric-sub {
+  font-style: normal;
+  font-size: var(--fs-xs);
+  color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

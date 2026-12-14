@@ -15,6 +15,20 @@ export function fmtDuration(s: number | null | undefined): string {
   return `${h} 时 ${min % 60} 分`;
 }
 
+/**
+ * 航点平均间距。
+ *
+ * 规划库把每一段固定重采样到 60 个节点，航点数只反映"有几段"、不反映远近
+ * （1.8 km 与 9.5 km 的单段都是 60 点），间距才看得出航线被离散得粗不粗。
+ */
+export function fmtSpacing(distance: number | null | undefined, waypoints: number | null | undefined): string {
+  if (distance === null || distance === undefined || waypoints === null || waypoints === undefined) return '—';
+  if (!Number.isFinite(distance) || !Number.isFinite(waypoints) || waypoints < 2) return '—';
+  const spacing = distance / (waypoints - 1);
+  if (!Number.isFinite(spacing) || spacing <= 0) return '—';
+  return `≈ ${spacing >= 100 ? Math.round(spacing / 10) * 10 : Math.round(spacing)} m`;
+}
+
 export function fmtTime(iso: string | number | undefined): string {
   if (!iso) return '—';
   const d = new Date(iso);

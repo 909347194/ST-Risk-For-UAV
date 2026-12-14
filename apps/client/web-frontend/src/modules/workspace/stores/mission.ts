@@ -27,6 +27,17 @@ function clampAlt(value: number): number {
   return Math.max(ALT_MIN_M, Math.min(ALT_MAX_M, value));
 }
 
+/**
+ * 航点平均间距（米）。
+ *
+ * 规划库把每一段固定重采样到 60 个节点，航点数因此只反映"有几段"、不反映远近；
+ * 间距才看得出这条航线被离散得粗不粗（1.8 km ≈ 30 m/点，9.5 km ≈ 160 m/点）。
+ */
+export function avgSpacing(distance: number, waypoints: number): number | null {
+  if (!Number.isFinite(distance) || !Number.isFinite(waypoints) || waypoints < 2) return null;
+  return distance / (waypoints - 1);
+}
+
 export type PickTarget = 'start' | 'goal' | 'task' | null;
 
 /**
@@ -317,7 +328,14 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     };
   }
 
-  /** 右侧「航程 / 预计 / 航点 / 高度」统一口径：巡回看整条航线，单段看 plan */
+  /**
+   * 右侧「航程 / 预计 / 航点 / 点距 / 高度」统一口径：巡回看整条航线，单段看 plan。
+   *
+   * ``spacing`` 是航点平均间距。规划库把**每一段**固定重采样到 60 个节点
+   * （``NLP_N_RESAMPLE``），所以航点数只跟"这条航线有几段"有关、与距离无关：
+   * 1.8 km 和 9.5 km 的单段都是 60 点，两段（去+返）拼起来 119 点。光看数字
+   * 读不出任何信息，真正有信息量的是间距——9.5 km 那条平均 160 m 才一个点。
+   */
   const routeStats = computed(() => {
     const route = activeRoute.value;
     if (route) {
@@ -325,6 +343,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         distance: route.totalDistance,
         duration: route.estimatedTime,
         waypoints: route.waypointCount,
+        spacing: avgSpacing(route.totalDistance, route.waypointCount),
         alt: route.altitude,
         stops: route.stops.length,
         returnHome: route.returnHome,
@@ -336,6 +355,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       distance: p.plan.totalDistance,
       duration: p.plan.estimatedTime,
       waypoints: p.plan.waypointCount,
+      spacing: avgSpacing(p.plan.totalDistance, p.plan.waypointCount),
       alt: p.flightAltitude ?? 0,
       stops: 1,
       returnHome: false,
