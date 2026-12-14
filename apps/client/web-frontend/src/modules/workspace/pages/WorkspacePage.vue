@@ -11,10 +11,10 @@
       <AppTopBar
         :compact="viewport.compact.value"
         :panel-open="ui.panelOpen"
-        :tools-open="drawerOpen"
+        :tools-open="ui.toolsOpen"
         @toggle-sidebar="toggleSidebar"
         @toggle-panel="ui.panelOpen = !ui.panelOpen"
-        @open-tools="drawerOpen = !drawerOpen"
+        @open-tools="ui.toolsOpen = !ui.toolsOpen"
         @refresh="refreshAll"
       />
 
@@ -37,9 +37,9 @@
         </div>
 
         <ToolDrawer
-          :open="drawerOpen"
+          :open="ui.toolsOpen"
           :floating="viewport.compact.value"
-          @close="drawerOpen = false"
+          @close="ui.toolsOpen = false"
         />
 
         <RightPanel
@@ -89,7 +89,6 @@ const viewport = useViewport();
 const sidebarOpen = ref(true);
 /** 用户手动折叠过侧栏后，就不再被断点自动接管 */
 const sidebarTouched = ref(false);
-const drawerOpen = ref(false);
 const fleetDialogOpen = ref(false);
 const editingUavId = ref<string | null>(null);
 

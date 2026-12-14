@@ -155,6 +155,17 @@
         </div>
 
         <div v-if="mission.mapNotice" class="clearance mono">{{ mission.mapNotice }}</div>
+
+        <!-- 风险评估是系统的核心卖点，以前只藏在默认关闭的工具抽屉里，还得手抄坐标 -->
+        <div class="risk-entry">
+          <button class="btn sm" @click="ui.openTool('risk')">风险评估</button>
+          <span class="hint">按当前任务预填无人机与位置</span>
+        </div>
+        <div v-if="riskSummary" class="risk-line">
+          <span class="tag" :class="riskSummary.pass ? 'ok' : 'danger'">{{ riskSummary.pass ? '通过' : '未通过' }}</span>
+          <span class="tag" :class="riskSummary.tone">风险 {{ riskSummary.levelText }}</span>
+          <span class="mono">综合 {{ riskSummary.overall }}%</span>
+        </div>
       </div>
 
       <div class="block">
@@ -245,7 +256,7 @@ import { useSessionStore } from '../stores/session';
 import { useFleetStore } from '../stores/fleet';
 import { useMissionStore } from '../stores/mission';
 import { useUiStore, type PanelTab } from '../stores/ui';
-import { fmtDistance, fmtDuration, fmtSpacing, fmtTime, statusMeta } from '../lib/format';
+import { fmtDistance, fmtDuration, fmtSpacing, fmtTime, RISK_TEXT, statusMeta } from '../lib/format';
 
 defineProps<{ floating: boolean; open: boolean }>();
 defineEmits<{
@@ -335,6 +346,24 @@ const busyText = computed(() => {
 
 /** 最近 8 条落盘的操作日志（倒序，最新在上） */
 const recentEvents = computed(() => [...session.events].slice(-8).reverse());
+
+/** 最近一次风险评估结论：评估完在调度页就能看到，不用再回工具抽屉翻 */
+const riskSummary = computed(() => {
+  const data = mission.risk as
+    | {
+        assessment?: { risk_level: string; overall_score: number };
+        pass_check?: boolean;
+      }
+    | null;
+  const a = data?.assessment;
+  if (!a) return null;
+  return {
+    pass: Boolean(data?.pass_check),
+    levelText: RISK_TEXT[a.risk_level] ?? a.risk_level,
+    tone: a.risk_level === 'low' ? 'ok' : a.risk_level === 'high' || a.risk_level === 'critical' ? 'danger' : 'warn',
+    overall: Math.round(a.overall_score * 100),
+  };
+});
 
 /** 算法代号 → 中文名：界面上不给用户选算法，只交代「系统这次用了什么」 */
 const ALGO_LABEL: Record<string, string> = {
@@ -559,6 +588,29 @@ function sendExample(text: string) {
   font-size: var(--fs-xs);
   color: var(--muted);
   word-break: break-word;
+}
+/* 风险评估入口：放在航线指标下面，和航线放在一起才像"主流程的一环" */
+.risk-entry {
+  margin-top: var(--sp-2);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.risk-entry .hint {
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+.risk-line {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.risk-line .mono {
+  margin-left: auto;
 }
 
 /* 算法不给用户选，只说明系统怎么定的 */

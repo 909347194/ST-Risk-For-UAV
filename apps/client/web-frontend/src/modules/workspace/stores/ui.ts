@@ -16,12 +16,24 @@ export interface Toast {
 
 export type PanelTab = 'chat' | 'dispatch' | 'fleet';
 
+/** 工具抽屉的标签页：放 store 里，任务卡上的「风险评估」按钮才能直接跳过去 */
+export type ToolTab = 'plan' | 'allocate' | 'adapt' | 'risk' | 'monitor';
+
 export const useUiStore = defineStore('workspace-ui', () => {
   const toasts = ref<Toast[]>([]);
   /** 右侧面板当前标签页 */
   const panelTab = ref<PanelTab>('chat');
   /** 窄屏下右栏改成浮层，这里记它开没开 */
   const panelOpen = ref(true);
+  /** 工具抽屉：默认关闭，标签页默认停在「规划」 */
+  const toolsOpen = ref(false);
+  const toolTab = ref<ToolTab>('plan');
+
+  /** 从主流程直接跳到某个工具页（风险评估入口就是这么进的） */
+  function openTool(tab: ToolTab) {
+    toolTab.value = tab;
+    toolsOpen.value = true;
+  }
 
   let seq = 0;
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -52,5 +64,5 @@ export const useUiStore = defineStore('workspace-ui', () => {
     toasts.value = toasts.value.filter((item) => item.id !== id);
   }
 
-  return { toasts, panelTab, panelOpen, push, dismiss };
+  return { toasts, panelTab, panelOpen, toolsOpen, toolTab, openTool, push, dismiss };
 });

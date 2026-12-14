@@ -127,6 +127,8 @@ export interface MissionTask {
   route?: MissionRoute | null;
   assignee: string | null;
   status: 'ready' | 'pending' | 'failed';
+  /** 终点那个任务点的载荷 (kg)；用户没说过就是 null。风险评估默认按它预填 */
+  payload?: number | null;
 }
 
 export interface LastAction {
@@ -367,6 +369,40 @@ export const useMissionStore = defineStore('workspace-mission', () => {
   }
 
   /**
+   * 风险评估的默认入参：跟着「当前任务」走。
+   *
+   * 以前风险面板的任务位置永远停在基站坐标，和刚派的任务点毫无关系，用户得自己
+   * 抄一遍经纬度——系统叫「时空风险评估与任务分配」，风险这一半却要手填。
+   * 位置取任务终点（巡回取最后一个停靠点），载荷取该点载荷，无人机取执行的那一架。
+   */
+  const riskTarget = computed(() => {
+    const task = tasks.value.find((t) => t.id === activeTaskId.value);
+    if (!task) return null;
+    const stops = task.route?.stops ?? [];
+    const last = stops[stops.length - 1];
+    return {
+      taskId: task.id,
+      title: task.title,
+      uavId: task.assignee ?? task.uavId,
+      lon: last?.lon ?? task.goal.lon,
+      lat: last?.lat ?? task.goal.lat,
+      payload: task.payload ?? null,
+    };
+  });
+
+  /** 把风险面板入参对齐到当前任务；没有任务时什么都不动，返回 false */
+  function applyRiskTarget(): boolean {
+    const target = riskTarget.value;
+    if (!target) return false;
+    draft.goal = { lon: target.lon, lat: target.lat };
+    const fleet = useFleetStore();
+    if (target.uavId && fleet.uavs.some((u) => u.id === target.uavId)) {
+      fleet.selectedUavId = target.uavId;
+    }
+    return true;
+  }
+
+  /**
    * 长任务取消。
    *
    * 派单实测要 18–63 秒（五机五点 63 s、单机四点串飞 56 s），以前只能干等。
@@ -508,6 +544,12 @@ export const useMissionStore = defineStore('workspace-mission', () => {
   function taskTitle(id: string | null): string {
     if (!id) return '';
     return tasks.value.find((t) => t.id === id)?.title ?? '';
+  }
+
+  /** 任务点载荷 → 任务卡上的载荷；用户没说过（0）就是 null，别把 0 当成"空载" */
+  function payloadOf(task: ParsedTask | undefined): number | null {
+    const weight = task?.payload_weight ?? 0;
+    return weight > 0 ? weight : null;
   }
 
   /** 点选任务：高亮这条航线；默认仍保留其它航线可见 */
@@ -1456,6 +1498,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       plan: route,
       assignee: uavId,
       status: 'ready',
+      payload: payloadOf(last.task),
     });
     activeTaskId.value = task.id;
     await persist();
@@ -1651,6 +1694,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         route,
         assignee: assignee.id,
         status: 'ready',
+        payload: payloadOf(usable[usable.length - 1]?.task),
       });
 
       // 巡航航线自带停靠点标注，清掉上一轮的分配点；分配结果也清掉，免得「已分配 3 条」误导
@@ -1835,6 +1879,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
           route,
           assignee: assigneeId,
           status: 'ready',
+          payload: payloadOf(items[items.length - 1]?.task),
         });
         created.push(task);
         boxes.push(...stops.map((s) => ({ lon: s.lon, lat: s.lat })));
@@ -2076,6 +2121,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
             route,
             assignee: s.uav_id,
             status: 'ready',
+            payload: payloadOf(items[items.length - 1]?.task),
           }),
         );
         planned.push(
@@ -2319,6 +2365,8 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     visibleRoutes,
     fitTasks,
     routeStats,
+    riskTarget,
+    applyRiskTarget,
     clearance,
     picking,
     busy,

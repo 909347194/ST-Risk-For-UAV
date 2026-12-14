@@ -191,6 +191,10 @@
         <div class="pane-title">飞行风险评估</div>
         <div class="pane-sub">选定一机一任务，给出碰撞 / 气象 / 电量三项风险。</div>
 
+        <div class="prefill" :class="{ none: !riskHint }">
+          {{ riskHint || '还没有当前任务：位置停在默认值，可手填或在地图上点选。' }}
+        </div>
+
         <div class="field">
           <label>无人机</label>
           <select v-model="fleet.selectedUavId" class="select">
@@ -198,7 +202,10 @@
           </select>
         </div>
         <div class="field">
-          <label>任务位置</label>
+          <label class="with-action">
+            任务位置
+            <button class="mini-btn" @click="mission.picking = 'goal'">地图选点</button>
+          </label>
           <div class="grid-2">
             <input v-model.number="mission.draft.goal.lon" class="input mono" type="number" step="0.00001" />
             <input v-model.number="mission.draft.goal.lat" class="input mono" type="number" step="0.00001" />
@@ -293,6 +300,7 @@ import { pythonApi } from '@/api/python';
 import { useFleetStore } from '../stores/fleet';
 import { useMissionStore } from '../stores/mission';
 import { useSessionStore } from '../stores/session';
+import { useUiStore, type ToolTab } from '../stores/ui';
 import { fmtDistance, fmtDuration, RISK_TEXT } from '../lib/format';
 
 const props = defineProps<{ open: boolean; floating: boolean }>();
@@ -301,22 +309,49 @@ defineEmits<{ close: [] }>();
 const fleet = useFleetStore();
 const mission = useMissionStore();
 const session = useSessionStore();
+const ui = useUiStore();
 
-const tabs = [
+const tabs: Array<{ key: ToolTab; label: string }> = [
   { key: 'plan', label: '规划' },
   { key: 'allocate', label: '分配' },
   { key: 'adapt', label: '适配' },
   { key: 'risk', label: '风险' },
   { key: 'monitor', label: '监控' },
-] as const;
+];
 
-const active = ref<(typeof tabs)[number]['key']>('plan');
+/** 标签页放 ui store：主流程的「风险评估」按钮要能直接跳到这一页 */
+const active = computed({
+  get: () => ui.toolTab,
+  set: (value: ToolTab) => {
+    ui.toolTab = value;
+  },
+});
+
 const localError = ref('');
 /** 分配算法不给用户选：后端 `auto` 会按场景决定（一架一趟优先、机不够分才串飞） */
 const ALLOC_ALGORITHM = 'auto' as const;
 const payloadWeight = ref(2);
 const reserve = ref(0.2);
 const weather = ref(0);
+/** 风险页预填来源说明：让用户知道「位置/无人机是跟着哪个任务来的」 */
+const riskHint = ref('');
+
+// 风险评估以前得自己抄坐标（默认停在基站），和刚派的任务点毫无关系。
+// 打开风险页时把位置 / 无人机 / 载荷对齐到当前任务；没有任务就明说，别让用户对着基站坐标瞎猜。
+watch(
+  () => [props.open, ui.toolTab] as const,
+  ([open, tab]) => {
+    if (!open || tab !== 'risk') return;
+    if (!mission.applyRiskTarget()) {
+      riskHint.value = '';
+      return;
+    }
+    const target = mission.riskTarget;
+    if (target?.payload) payloadWeight.value = target.payload;
+    riskHint.value = target ? `已按当前任务预填：${target.uavId} → ${target.title}` : '';
+  },
+  { immediate: true },
+);
 
 interface UiTask {
   key: string;
@@ -634,6 +669,26 @@ watch(
   color: var(--muted);
   margin-top: -6px;
   line-height: 1.5;
+}
+/* 风险页预填说明：有当前任务时是绿底（"已按任务预填"），没有时灰底（别对着基站坐标瞎猜） */
+.prefill {
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--ok-text);
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-line);
+  border-radius: var(--r-sm);
+  padding: 6px 8px;
+}
+.prefill.none {
+  color: var(--muted);
+  background: var(--panel-sunken);
+  border-color: var(--line);
+}
+.field > label.with-action {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 .point-block {
   border: 1px solid var(--line);
