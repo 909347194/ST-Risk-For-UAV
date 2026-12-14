@@ -2141,6 +2141,59 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         : '';
     const algoText =
       result.algorithm_used === 'locked' ? '按你的指派锁定（不重新选机）' : result.algorithm_used;
+
+    // ── 结果解释：只陈述事实，不粉饰 ────────────────────────
+    // ① 多架飞同一条航线（「两架去大昭寺」）：用户点名多架去同一个点时这是
+    //    并行 / 冗余，不是系统重复派单——不说清楚会被当成 bug。
+    const uavsByStops = new Map<string, string[]>();
+    for (const s of sorties) {
+      const names = groupOf(s).map((u) => stopOf(u).name);
+      if (names.length === 0) continue;
+      const key = names.join(' → ');
+      uavsByStops.set(key, [...(uavsByStops.get(key) ?? []), s.uav_id]);
+    }
+    const duplicateNotes = [...uavsByStops.entries()]
+      .filter(([, uavs]) => uavs.length > 1)
+      .map(
+        ([key, uavs]) =>
+          `${uavs.join('、')} 飞的是同一条航线（${key}）：按你的指派并行执行，不是重复派单。`,
+      );
+
+    // ② 各架航程悬殊（2 机 3 点实测 8.47 km vs 2.10 km）：分配器按**总航程最短**
+    //    选方案，不做里程均衡——不说清楚用户会以为分错了。
+    const flown = created
+      .filter((t) => t.route)
+      .map((t) => ({ uav: t.uavId, distance: t.route!.totalDistance }));
+    let imbalanceNote = '';
+    if (flown.length >= 2) {
+      const sorted = [...flown].sort((a, b) => b.distance - a.distance);
+      const longest = sorted[0];
+      const shortest = sorted[sorted.length - 1];
+      if (shortest.distance > 0 && longest.distance / shortest.distance >= 2) {
+        imbalanceNote =
+          `各架航程不均：${longest.uav} ${fmtDistance(longest.distance)}，` +
+          `${shortest.uav} ${fmtDistance(shortest.distance)} —— ` +
+          '分配器按总航程最短选方案，不做里程均衡。';
+      }
+    }
+    const notes = [...duplicateNotes, ...(imbalanceNote ? [imbalanceNote] : [])];
+
+    // ③ 点名 N 架却只派出 M 架（「派两架去大昭寺」只有 1 个点）：
+    //    一架机一趟，点不够时多的机没有任务可飞——不说清楚像系统没听见。
+    const mentioned = parsed.uavCount ?? null;
+    if (mentioned !== null && mentioned > sorties.length) {
+      notes.push(
+        `你点名 ${mentioned} 架，实际只派出 ${sorties.length} 架：` +
+          `任务点共 ${usable.length} 个，分配器按「一架机一趟」派，点不够时多的机没有任务可飞；` +
+          '要让每架都出勤，请说清「第 1 架去 A、第 2 架去 B」。',
+      );
+    }
+
+    // 解析阶段的提示（idle 机不够、点名架数没落实等）以前在这条分支里被丢掉了，
+    // 用户只看到结果、看不到为什么少了机。
+    const parseWarnings =
+      parsed.warnings.length > 0 ? `\n提示：${parsed.warnings.join('；')}` : '';
+
     // 区分「用户要求的点数」与「实际分出去的点数」：原来写成「4 个点」会把
     // 3 个未分配的点也算进去，读起来像四个都投完了。
     const assignedCount = result.allocations.length;
@@ -2154,8 +2207,10 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       `已生成方案：${sorties.length} 架机、${countText}，${algoText}。\n` +
         (planned.length > 0 ? `已生成航线：\n${planned.join('\n')}` : '没有生成任何航线。') +
         (failures.length > 0 ? `\n未规划：\n${failures.join('\n')}` : '') +
+        (notes.length > 0 ? `\n${notes.join('\n')}` : '') +
         unassigned +
         reasonText +
+        parseWarnings +
         '\n左侧每条都是一整条航线（含返航），点开即可查看。' +
         '\n注意：当前只生成了方案，无人机尚未下发执行。',
       'allocate',
