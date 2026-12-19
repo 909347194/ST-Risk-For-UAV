@@ -1,6 +1,8 @@
-# 阿里云 ECS（2核2G / 40G，Ubuntu 26.04）部署手册
+# 阿里云 ECS（2核2G / 40G，Ubuntu 24.04 LTS）部署手册
 
-> 适用：`ecs.e-c1m1.large`（2 vCPU 2 GiB，华北2 北京，ESSD Entry 40 GiB，Ubuntu 26.04）。
+> 适用：`ecs.e-c1m1.large`（2 vCPU 2 GiB，华北2 北京，ESSD Entry 40 GiB，Ubuntu 24.04 LTS）。
+> 24.04 LTS 对 Docker 支持成熟，`docker.io` + `docker-compose-v2` 在 Ubuntu 官方源可直接装；
+> 之前的 Ubuntu 26.04 镜像不再使用。
 > 2G 内存装不下「Postgres + Python 算法 + Node + Nginx」+ 镜像构建，所以采用：
 > **本地（Windows Docker Desktop）构建镜像 + 本地导出数据库 → 上传服务器 → `docker load` 直接运行**。
 > 服务器上不执行 `docker compose build`，也不需要连 Docker Hub / GitHub release。
