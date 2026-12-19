@@ -1,6 +1,7 @@
 # 阿里云 ECS（2核2G / 40G，Ubuntu 24.04 LTS）部署手册
 
-> 适用：`ecs.e-c1m1.large`（2 vCPU 2 GiB，华北2 北京，ESSD Entry 40 GiB，Ubuntu 24.04 LTS）。
+> 适用：`ecs.e-c1m1.large`（2 vCPU 2 GiB，华中1 武汉-本地地域，ESSD Entry 40 GiB，Ubuntu 24.04 LTS）。
+> 购买时选了 0 Mbps 带宽/未分配公网 IP 的话，在实例页点「分配公网 IP」：计费选「按使用流量」、峰值带宽 5 Mbps。
 > 24.04 LTS 对 Docker 支持成熟，`docker.io` + `docker-compose-v2` 在 Ubuntu 官方源可直接装；
 > 之前的 Ubuntu 26.04 镜像不再使用。
 > 2G 内存装不下「Postgres + Python 算法 + Node + Nginx」+ 镜像构建，所以采用：
