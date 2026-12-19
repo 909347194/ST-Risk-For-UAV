@@ -7,9 +7,11 @@ from typing import Literal
 from pydantic_settings import BaseSettings
 
 # src/utils/config.py -> parents[2] = apps/server/python-fastapi-backend
-_BACKEND_ROOT = Path(__file__).resolve().parents[2]
-# parents[5] = 仓库根 ST-Risk-For-UAV-1
-_REPO_ROOT = Path(__file__).resolve().parents[5]
+# 容器里源码在 /app/src/utils/config.py，层级不够 6 层（parents 越界），需按实际层数兜底
+_THIS_FILE = Path(__file__).resolve()
+_BACKEND_ROOT = _THIS_FILE.parents[2] if len(_THIS_FILE.parents) > 2 else _THIS_FILE.parent
+# 本地仓库 parents[5] = 仓库根 ST-Risk-For-UAV-1；容器里退化为后端根（env_file 不存在靠环境变量）
+_REPO_ROOT = _THIS_FILE.parents[5] if len(_THIS_FILE.parents) > 5 else _BACKEND_ROOT
 
 
 class Settings(BaseSettings):
