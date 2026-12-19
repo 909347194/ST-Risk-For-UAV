@@ -1,29 +1,40 @@
 services:
   postgres:
-    image: pgvector/pgvector:pg16
+    build:
+      context: ../..
+      dockerfile: infra/docker/Dockerfile.postgres
+    image: st-risk/postgres:local
+    restart: unless-stopped
     environment:
       POSTGRES_DB: st_risk
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
+    # 只绑定本机回环：公网访问走 8080 前端，数据库不对公网暴露
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ../db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
   python-backend:
     build:
       context: ../..
       dockerfile: infra/docker/Dockerfile.python
+    image: st-risk/python-backend:local
+    restart: unless-stopped
+    env_file:
+      - ../../.env
     environment:
       UAV_DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/st_risk
+      UAV_REPOSITORY_BACKEND: db
+      UAV_PERSIST_RESULTS: "on"
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -32,11 +43,19 @@ services:
     build:
       context: ../..
       dockerfile: infra/docker/Dockerfile.node
+    image: st-risk/node-backend:local
+    restart: unless-stopped
+    env_file:
+      - ../../.env
     environment:
+      NODE_ENV: production
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/st_risk
       PYTHON_BACKEND_URL: http://python-backend:8000
+      SPACES_DIR: /app/spaces
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - spaces:/app/spaces
     depends_on:
       - python-backend
 
@@ -44,10 +63,13 @@ services:
     build:
       context: ../..
       dockerfile: infra/docker/Dockerfile.frontend
+    image: st-risk/frontend:local
+    restart: unless-stopped
     ports:
-      - "80:80"
+      - "8080:80"
     depends_on:
       - node-backend
 
 volumes:
   pgdata:
+  spaces:

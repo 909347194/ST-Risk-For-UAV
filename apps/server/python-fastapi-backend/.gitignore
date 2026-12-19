@@ -21,3 +21,7 @@ scripts/*
 data/worlds/*/building/
 data/worlds/*/*.tif
 data/results/
+# 例外：拉萨世界数据随仓库/镜像分发（服务器部署无需本地 D:/西藏 源数据重建，前端要 fetch 建筑/运营区）
+!data/worlds/lhasa_chengguan/building/
+!data/worlds/lhasa_chengguan/building/buildings.geojson
+!data/worlds/lhasa_chengguan/dem.tif

@@ -3,6 +3,7 @@
 import './config/load-env'; // 必须最先执行：db/engine 在模块加载时读 DATABASE_URL
 import * as readline from 'readline';
 import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app';
 
 // ── 控制台输出工具 ──────────────────────────────────────────────
@@ -37,9 +38,12 @@ async function bootstrap() {
     process.stdout.setDefaultEncoding('utf-8');
   }
 
-  const app = await NestFactory.create(AppModule, {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     logger: ['log', 'error', 'warn'],
+    // 对话工程 messages/routes 落盘请求体会超过默认 100kb，统一放宽到 16mb
+    bodyParser: false,
   });
+  app.useBodyParser('json', { limit: '16mb' });
 
   app.setGlobalPrefix('api/v1');
 
