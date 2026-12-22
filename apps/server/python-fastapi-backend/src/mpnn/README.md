@@ -1,17 +1,27 @@
 # 无人机与任务匹配 · 成本感知 MPNN v3
 
-本分支提供单轮一对一分配。接口输出为规划建议，仿真成功概率未经实飞校准。默认的普通分配算法仍为 hungarian。
+任务分配默认使用 MPNN v3。结果为规划建议，仿真成功概率未经实飞校准。
+
+## 接入与升级
+
+在 Python 后端目录执行 `.venv\Scripts\python.exe -m alembic upgrade head`。共享业务库应到达版本 `35a7e0da82cc`。既有无人机未登记的设备保持为空，不能满足相应要求。按实物填写机型、传感器，避免把缺失数据当作已配备。已使用 Alembic 管理的表无需重复运行 Drizzle 建表。
+
+Node 的 `POST /api/v1/nl/parse` 接受自然语言和按任务下标传入的 `locations`；确认值覆盖模型输出。每点可提供 `allowed_models`、`required_sensors` 和正整数 `required_uavs`。设 `execute=true` 直接请求分配。明确锁定到机的指令保留人工分组。
+
+* `auto` 先满足多机任务，再对其余任务按轮匹配。每轮用 MPNN 净效益和可行矩阵做匈牙利匹配，按最小增量距离插入航点。多轮属于启发式求解，无全局最优保证。
+* `mpnn_hungarian` 严格一对一，`mpnn_multi` 允许同机串飞、一任务多机。每个任务的 `required_uavs` 缺省为 1。若为 2，则两架机必须各自满足全部设备与载荷要求，缺一则整组不分配。不支持拆分载荷、同步到达和中途补电。
+* 每条路线按出发点返航，按整趟总载荷、总航时和电量检查。任务时限含返程。同一任务可出现在不同机的 `sorties` 中，历史记录按不同任务 ID 计数。显式指定旧算法仍可对照。
 
 ## 使用
 
 工作台 → 工具 → 适配 → 任务适配评估，选择成本感知 MPNN 或规则评估。机队窗口填写每架无人机的实际设备，适配窗口填写任务最低要求。在同一批量请求中，所有候选机参与一张图。推荐机为可行集合中得分最高者，负净效益也可能入选。旧 /api/v1/mpnn 路由仅作兼容，不单列业务模块。
 
-从 apps/server/python-fastapi-backend 启动现有 FastAPI 服务。默认读取 src/mpnn/model_v3.npz，使用 NumPy CPU 推理。无须安装 Torch。设置 UAV_MPNN_ENGINE=heuristic 可切回基线，auto 在权重不可用时回落基线，mpnn 加载失败会报错。设置 UAV_MPNN_MODEL_PATH 可改用其他 v3 权重，.pt 需要 PyTorch。更换同路径权重后重启进程或 POST /api/v1/adaptability/cache/reset。
+从 apps/server/python-fastapi-backend 启动现有 FastAPI 服务。默认读取 src/mpnn/model_v3.npz，使用 NumPy CPU 推理。无须安装 Torch。独立评估接口设置 UAV_MPNN_ENGINE=heuristic 可切回基线，auto 在权重不可用时回落基线，mpnn 加载失败会报错。设置 UAV_MPNN_MODEL_PATH 可改用其他 v3 权重，.pt 需要 PyTorch。更换同路径权重后重启进程或 POST /api/v1/adaptability/cache/reset。
 
 | 接口 | 用途 |
 |---|---|
 | GET /api/v1/adaptability/model | 验证 engine 为 cost-aware-mpnn 且 available 为 true |
-| POST /api/v1/tasks/allocate | 传入以下示例。可选 mpnn_hungarian 或 mpnn_greedy |
+| POST /api/v1/tasks/allocate | 默认 auto，可指定 mpnn_hungarian 或 mpnn_multi |
 | POST /api/v1/adaptability/score-matrix | 同样的 uavs 和 tasks，去掉 algorithm，添加 include_pairs=true 获取配对明细 |
 | POST /api/v1/adaptability/batch | 传入 uavs、task、engine（mpnn 或 rule）及 min_battery_reserve |
 | POST /api/v1/adaptability/evaluate | 传入单个 uav 和 task。仅按 taskId 查询依赖进程内登记缓存 |
@@ -34,6 +44,7 @@
 |---|---|---|---|
 | uavs | airframe_model | airframeModel | null |
 | uavs | sensors | sensors | {} |
+| tasks | required_uavs | requiredUavs | 1 |
 | tasks | allowed_models | allowedModels | [] |
 | tasks | required_sensors | requiredSensors | {} |
 
@@ -90,4 +101,4 @@ artifacts/v3/test.jsonl 按行保存场景、原始 API 对象和目标矩阵。
 
 ## 联调记录
 
-在隔离 PostgreSQL 18 + PostGIS 库中先执行 0000、插入旧格式记录、再执行 0001，核对旧记录的设备和需求均为空。加入 Rescue 机型 U2，配备 640 像素热成像和 RTK。任务 T 要求 Rescue、热成像宽度至少 320 和 RTK。Node 注册的 allocation.assign Worker 经 Drizzle 加载 U1 和 U2，调用 FastAPI 的 mpnn_hungarian，返回 U2 → T。测试实例已停止，未修改业务库。升级业务服务前须先应用 0001 迁移。
+在隔离 PostgreSQL 18 + PostGIS 库中先执行 0000、插入旧格式记录、再执行 0001，核对旧记录的设备和需求均为空。加入 Rescue 机型 U2，配备 640 像素热成像和 RTK。任务 T 要求 Rescue、热成像宽度至少 320 和 RTK。Node 注册的 allocation.assign Worker 经 Drizzle 加载 U1 和 U2，调用 FastAPI 的 mpnn_hungarian，返回 U2 → T。测试实例已停止，未修改业务库。当前版本的迁移见上方接入与升级。

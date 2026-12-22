@@ -10,7 +10,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { pgClient } from '@/db/engine';
 
-export interface TaskWrite {
+import type { Requirements } from '../dto/parse-request.dto';
+
+export interface TaskWrite extends Requirements {
   id: string;
   name: string;
   position: { x: number; y: number; z: number };
@@ -52,6 +54,9 @@ export class TaskRepo {
         x: t.position.x,
         y: t.position.y,
         z: t.position.z,
+        required_uavs: t.required_uavs ?? 1,
+        allowed_models: t.allowed_models ?? [],
+        required_sensors: t.required_sensors ?? {},
         priority: t.priority,
         payload_weight: t.payload_weight,
         time_limit: t.time_limit,
@@ -59,7 +64,7 @@ export class TaskRepo {
     );
     try {
       const rows = (await pgClient`
-        INSERT INTO tasks (id, name, position, priority, payload_weight, time_limit, status)
+        INSERT INTO tasks (id, name, position, priority, payload_weight, time_limit, required_uavs, allowed_models, required_sensors, status)
         SELECT t->>'id',
                t->>'name',
                ST_SetSRID(ST_MakePoint((t->>'x')::float8,
@@ -68,6 +73,9 @@ export class TaskRepo {
                COALESCE(t->>'priority', 'medium'),
                COALESCE((t->>'payload_weight')::float8, 0),
                NULLIF(t->>'time_limit', '')::float8,
+               (t->>'required_uavs')::integer,
+               ARRAY(SELECT jsonb_array_elements_text(t->'allowed_models')),
+               t->'required_sensors',
                'pending'
         FROM jsonb_array_elements(${payload}::jsonb) AS t
         ON CONFLICT (id) DO UPDATE
@@ -76,6 +84,9 @@ export class TaskRepo {
             priority = EXCLUDED.priority,
             payload_weight = EXCLUDED.payload_weight,
             time_limit = EXCLUDED.time_limit,
+            required_uavs = EXCLUDED.required_uavs,
+            allowed_models = EXCLUDED.allowed_models,
+            required_sensors = EXCLUDED.required_sensors,
             updated_at = now()
         RETURNING id
       `) as unknown as { id: string }[];

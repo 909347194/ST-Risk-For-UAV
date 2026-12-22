@@ -8,6 +8,8 @@
 // 这样换后端契约时只改本文件，不用重新调 prompt。
 
 import { Injectable, Logger } from '@nestjs/common';
+import { equipmentFleet, placeEquipment, readEquipment, supports } from './equipment';
+import { requirements, type Requirements } from './dto/parse-request.dto';
 import { createHash } from 'node:crypto';
 import { PythonBackendClient } from '@/clients';
 import { PiAiFactory } from './llm/pi-ai.factory';
@@ -49,7 +51,7 @@ export interface ScenarioOut {
   flight_altitude_m: number | null;
 }
 
-interface LlmTaskOut {
+interface LlmTaskOut extends Requirements {
   name: string;
   /** 用户嘴里说的地名（"色拉寺""八廓街"），坐标只能由它查库得到 */
   place_name?: string;
@@ -77,7 +79,7 @@ interface EmitPlanArgs {
 /** 可直接 POST 给 Python /api/v1/tasks/allocate 的报文 */
 export interface AllocateRequestOut {
   uavs: UavRow[];
-  tasks: Array<{
+  tasks: Array<Requirements & {
     id: string;
     position: { x: number; y: number; z: number };
     priority: string;
@@ -87,10 +89,11 @@ export interface AllocateRequestOut {
   stations: StationRow[];
   algorithm: string;
   params: Record<string, unknown> | null;
+  require_all_uavs?: boolean;
   energy_strategy: string;
 }
 
-export interface ParsedTask {
+export interface ParsedTask extends Requirements {
   id: string;
   name: string;
   /** 用户说的地名（LLM 原样），没提到则为 null */
@@ -132,7 +135,7 @@ export interface CraftAssignment {
  * 422 时带回去的「任务点清单」：前端据此弹框，让用户逐点补位置与高度。
  * 已落地的点也一并返回，前端按下标回传 locations 时才能对齐。
  */
-export interface ClarifyTaskInfo {
+export interface ClarifyTaskInfo extends Requirements {
   /** 在 tasks 里的下标（0 起），locations 按它对齐 */
   index: number;
   name: string;
@@ -194,8 +197,8 @@ export interface ParseResult {
 
 /** scenario 里非算法维度，只是描述，进不了 Python 报文 */
 const ALGORITHM_BY_MODE: Record<string, string> = {
-  single: 'hungarian',
-  multi: 'cw',
+  single: 'mpnn_hungarian',
+  multi: 'mpnn_multi',
 };
 
 /** 模型给的机数兜底归一：只接受 ≥1 的整数，其余当没说 */
@@ -223,7 +226,7 @@ export class NlIntentService {
       execute?: boolean;
       algorithm?: string;
       /** 用户在补点弹框里确认过的坐标（局部米制），按下标对应 tasks */
-      locations?: Array<{
+      locations?: Array<Requirements & {
         x: number;
         y: number;
         z?: number;
@@ -252,18 +255,18 @@ export class NlIntentService {
     }
     const unsupported = Boolean(unsupportedReason);
 
-    if (args.scenario.time_budget_ms !== null && (args.scenario.time_budget_ms ?? 0) <= 0) {
+    if (args.scenario.time_budget_ms != null && (args.scenario.time_budget_ms ?? 0) <= 0) {
       warnings.push(`time_budget_ms=${args.scenario.time_budget_ms} 非正，已置 null`);
       args.scenario.time_budget_ms = null;
     }
-    if (args.scenario.time_budget_ms !== null) {
+    if (args.scenario.time_budget_ms != null) {
       warnings.push(
         `time_budget_ms=${args.scenario.time_budget_ms} 仅作场景描述：Python /tasks/allocate 不支持求解时限，已忽略`,
       );
     }
     if (args.scenario.return_mode && args.scenario.return_mode !== 'open') {
       warnings.push(
-        `return_mode=${args.scenario.return_mode} 分配器本身不算返航：返航段需由 /airspace/plan-route 的 returnToStart 补`,
+        `return_mode=${args.scenario.return_mode} MPNN 已预留返航电量，具体返航段需由 /airspace/plan-route 的 returnToStart 补`,
       );
     }
     if (args.scenario.time_windows === true) {
@@ -319,6 +322,13 @@ export class NlIntentService {
       const key = normPlace(corePlace(t.place_name));
       const poi = key ? (poiMap.get(key) ?? null) : null;
       const caller = injected[i];
+      const fallback = total === 1 ? readEquipment(instruction) : {};
+      const parsed = requirements.safeParse({
+        required_uavs: caller?.required_uavs ?? t.required_uavs,
+        allowed_models: caller?.allowed_models ?? t.allowed_models ?? fallback.allowed_models,
+        required_sensors: caller?.required_sensors ?? t.required_sensors ?? fallback.required_sensors,
+      });
+      if (!parsed.success) throw new LlmInvalidOutputError(`第 ${i + 1} 个任务的机型或传感器参数无效`);
 
       let position: { x: number; y: number; z: number };
       let positionSource: ParsedTask['positionSource'];
@@ -358,6 +368,9 @@ export class NlIntentService {
         priority: t.priority ?? 'medium',
         // 弹框里用户确认/改过的载荷优先；没动过才用模型解析值
         payload_weight: caller?.payload_weight ?? t.payload_weight_kg ?? 0,
+        required_uavs: parsed.data.required_uavs ?? 1,
+        allowed_models: parsed.data.allowed_models ?? [],
+        required_sensors: parsed.data.required_sensors ?? {},
         time_limit: t.time_limit_sec ?? null,
         positionSource,
         coordinateMissing: positionSource === 'none',
@@ -402,7 +415,7 @@ export class NlIntentService {
         const quota = quotaOf.get(place) as { count: number; explicit: boolean };
         const have = byPlace.get(place) as ParsedTask[];
 
-        if (!quota.explicit) {
+        if (!quota.explicit || have.some(t => (t.required_uavs ?? 1) > 1)) {
           // 没明确指派 → 1 对 1：模型自己拆出来的**同一个点**的副本收掉。
           // 判重口径 = 同地点 + 同坐标 + 同载荷；坐标不同的点是真不同的点，不动。
           const kept: ParsedTask[] = [];
@@ -412,6 +425,9 @@ export class NlIntentService {
               (k) =>
                 Math.abs(k.position.x - item.position.x) < 1e-6 &&
                 Math.abs(k.position.y - item.position.y) < 1e-6 &&
+                k.required_uavs === item.required_uavs && k.priority === item.priority && k.time_limit === item.time_limit &&
+                JSON.stringify(k.allowed_models) === JSON.stringify(item.allowed_models) &&
+                JSON.stringify(k.required_sensors) === JSON.stringify(item.required_sensors) &&
                 (k.payload_weight ?? 0) === (item.payload_weight ?? 0),
             );
             if (dup) dropped += 1;
@@ -488,6 +504,9 @@ export class NlIntentService {
           z: t.position.z,
           suggestions: hintByIndex.get(index) ?? [],
           resolved: !t.coordinateMissing,
+          required_uavs: t.required_uavs,
+          allowed_models: t.allowed_models,
+          required_sensors: t.required_sensors,
           payload_weight: t.payload_weight,
         })),
       );
@@ -505,7 +524,7 @@ export class NlIntentService {
     // 用户一句话常同时给机数和分组：
     //   「派两架，一架依次巡航 A、B、C，另一架飞到 D」
     // 旧行为把库里所有 idle 机都塞给分配器，CW 就按 4 架分车。现在：
-    //   ① 机数取点名值，request.uavs 只留 N 架（离各自任务最近的那几架）；
+    //   ① MPNN 保留完整候选池，以 params.fleet_size 传递点名架数；
     //   ② 每个点带 craft 号时按架分组锁定 uav → 任务，不再交给分车算法。
     // 架数**以原文为准**，模型输出兜底：模型常常按自己分的组数回填 uav_count，
     // 用户说「派三架」而模型只分 2 组时会返回 2，把用户明确说的架数盖掉。
@@ -561,11 +580,14 @@ export class NlIntentService {
           '要锁定到具体某架请说「第 1 架去 A、第 2 架去 B」',
       );
     }
-    const useGrouping = allGrouped && !groupingShort;
+    const shared = tasks.some(t => (t.required_uavs ?? 1) > 1);
+    const useGrouping = allGrouped && !groupingShort && !shared &&
+      (grouped.size > 1 || /依次|按顺序|先.+再/.test(instruction));
+    if (shared && mentioned === null) fleetSize = uavs.length;
 
     if (mentioned !== null && mentioned < uavs.length) {
       warnings.push(
-        `按你点名的 ${mentioned} 架执行：库中 ${uavs.length} 架 idle，其余 ${uavs.length - mentioned} 架不参与本次任务`,
+        `库中有 ${uavs.length} 架待命，本次要求派出 ${mentioned} 架`,
       );
     }
 
@@ -615,6 +637,12 @@ export class NlIntentService {
           byCraft: new Map<number, UavRow>(),
         };
 
+    const constrained = tasks.some(t => t.allowed_models?.length || Object.keys(t.required_sensors ?? {}).length);
+    if (constrained && !useGrouping && picked.length < uavs.length) {
+      const ordered = [...picked, ...uavs.filter(u => !picked.includes(u))];
+      picked.splice(0, picked.length, ...equipmentFleet(ordered, tasks, fleetSize));
+    }
+
     const crafts: CraftAssignment[] = [];
     const usedUavIds = new Set<string>();
     if (useGrouping) {
@@ -623,6 +651,19 @@ export class NlIntentService {
         let uav = byCraft.get(craft);
         if (!uav || usedUavIds.has(uav.id)) {
           uav = picked.find((u) => !usedUavIds.has(u.id));
+        }
+        if (constrained) {
+          const eligible = (u: UavRow) => !usedUavIds.has(u.id) &&
+            idxs.every(i => supports(u, tasks[i])) &&
+            idxs.reduce((sum, i) => sum + tasks[i].payload_weight, 0) <= u.max_payload;
+          if (!uav || !eligible(uav)) {
+            uav = picked.find(eligible) ?? uavs.find(eligible);
+            if (!uav) throw new LlmInvalidOutputError('锁定分组没有可用的匹配机型、传感器或载荷，请调整分组');
+            if (!picked.includes(uav)) {
+              const idx = picked.findIndex(u => !usedUavIds.has(u.id));
+              picked[idx] = uav;
+            }
+          }
         }
         if (!uav) {
           warnings.push(`第 ${craft} 架没有可用无人机，该组任务未指派`);
@@ -651,7 +692,7 @@ export class NlIntentService {
     if (!preciseAssignment) crafts.length = 0;
 
     // 单机巡回（兼容旧字段）：只派 1 架且多点
-    const singleCraftTour = fleetSize === 1 && tasks.length >= 2;
+    const singleCraftTour = fleetSize === 1 && tasks.length >= 2 && preciseAssignment;
     const returnHome = singleCraftTour && args.scenario.return_mode !== 'open';
     if (singleCraftTour) {
       warnings.push(
@@ -671,6 +712,21 @@ export class NlIntentService {
       warnings.push(`${fleetSize - crafts.length} 架没有分到任务（你只安排了其中 ${crafts.length} 架）`);
     }
 
+    // ── 5. 算法推导 ─────────────────────────────────────────
+    const algorithm = shared && !options.algorithm ? 'mpnn_multi' : this.pickAlgorithm(args.scenario, options.algorithm);
+    if (shared && !['auto', 'mpnn_multi'].includes(algorithm)) {
+      throw new LlmInvalidOutputError('多机任务需要 auto 或 mpnn_multi');
+    }
+    if (options.algorithm) {
+      warnings.push(
+        `算法由请求指定为 ${options.algorithm}（仅按场景自动推导会是 ${this.pickAlgorithm(args.scenario)}）`,
+      );
+    }
+    // Preserve the full pool: one versatile aircraft cannot fill several attendance slots.
+    const selectFromPool = !preciseAssignment && mentioned !== null && fleetSize > 0 &&
+      ['auto', 'mpnn_hungarian', 'mpnn_multi'].includes(algorithm);
+    const params = selectFromPool ? { fleet_size: fleetSize } : this.pickParams(algorithm);
+
     // 写回 tasks 表：任务点变成可追溯的主数据，allocation_items.task_id 不再悬空
     if (tasks.length > 0) {
       try {
@@ -680,6 +736,9 @@ export class NlIntentService {
             name: t.name,
             position: t.position,
             priority: t.priority,
+            required_uavs: t.required_uavs,
+            allowed_models: t.allowed_models,
+            required_sensors: t.required_sensors,
             payload_weight: t.payload_weight,
             time_limit: t.time_limit,
           })),
@@ -692,20 +751,15 @@ export class NlIntentService {
       }
     }
 
-    // ── 5. 算法推导 ─────────────────────────────────────────
-    const algorithm = this.pickAlgorithm(args.scenario, options.algorithm);
-    if (options.algorithm) {
-      warnings.push(
-        `算法由请求指定为 ${options.algorithm}（仅按场景自动推导会是 ${this.pickAlgorithm(args.scenario)}）`,
-      );
-    }
-    const params = this.pickParams(algorithm);
-
-    // ── 6. 组装 Python 报文（uavs 只放本次实际派出的 N 架）────────
+    // ── 6. 组装 Python 报文，区分候选数量与要求出勤数量 ──
     const energyStrategy = args.scenario.charging === true ? 'auto' : 'none';
     const request: AllocateRequestOut = {
-      uavs: picked,
-      tasks: tasks.map(({ id, position, priority, payload_weight, time_limit }) => ({
+      uavs: selectFromPool ? [...picked, ...uavs.filter(u => !picked.includes(u))] : picked,
+      require_all_uavs: selectFromPool,
+      tasks: tasks.map(({ id, position, priority, payload_weight, time_limit, required_uavs, allowed_models, required_sensors }) => ({
+        required_uavs,
+        allowed_models,
+        required_sensors,
         id,
         position,
         priority,
@@ -791,10 +845,10 @@ export class NlIntentService {
     return this.piFactory.describe();
   }
 
-  /** 场景 → 算法：异构/大机群优先 de，多目标巡回用 cw，其余一对一用 hungarian */
+  /** 场景 → 算法：按是否允许串飞选择 MPNN 解码方式 */
   private pickAlgorithm(s: ScenarioOut, override?: string): string {
     if (override) return override;
-    if (s.heterogeneous === true) return 'de';
+    if (s.access_mode == null) return 'auto';
     if (s.access_mode === 'multi') return ALGORITHM_BY_MODE.multi;
     return ALGORITHM_BY_MODE.single;
   }
@@ -908,7 +962,9 @@ export class NlIntentService {
         time_budget_ms: null,
         flight_altitude_m: alt !== null && alt > 0 ? alt : null,
       },
-      tasks: places.map((p) => ({ name: `${p}巡航`, place_name: p })),
+      tasks: places.map(p => ({
+        name: p + '巡航', place_name: p, ...placeEquipment(instruction, places, p),
+      })),
       uav_count: uavCountInText(instruction),
       field_evidence: evidence,
     };

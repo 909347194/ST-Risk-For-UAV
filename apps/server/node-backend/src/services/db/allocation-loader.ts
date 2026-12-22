@@ -39,7 +39,7 @@ export function allocationPayload(
     tasks: requested.map(t => {
       if (t.status !== 'pending') throw new Error(`Task unavailable: ${t.id}`);
       return {
-        allowed_models: t.allowedModels, required_sensors: t.requiredSensors,
+        required_uavs: t.requiredUavs, allowed_models: t.allowedModels, required_sensors: t.requiredSensors,
         id: t.id, position: point(t.position, t.z), priority: t.priority,
         payload_weight: t.payloadWeight, time_limit: t.timeLimit,
       };
@@ -59,7 +59,7 @@ export const allocationLoader: AllocationPayloadLoader = {
       }).from(uavs).where(inArray(uavs.id, uavIds)),
       db.select({
         id: tasks.id, priority: tasks.priority, status: tasks.status, timeLimit: tasks.timeLimit,
-        payloadWeight: tasks.payloadWeight, allowedModels: tasks.allowedModels, requiredSensors: tasks.requiredSensors,
+        requiredUavs: tasks.requiredUavs, payloadWeight: tasks.payloadWeight, allowedModels: tasks.allowedModels, requiredSensors: tasks.requiredSensors,
         position: sql<[number, number]>`json_build_array(ST_X(${tasks.position}), ST_Y(${tasks.position}))`,
         z: sql<number>`COALESCE(ST_Z(${tasks.position}), 0)`,
       }).from(tasks).where(inArray(tasks.id, taskIds)),

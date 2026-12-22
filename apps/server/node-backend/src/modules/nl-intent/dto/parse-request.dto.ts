@@ -2,6 +2,19 @@
 
 import { z } from 'zod';
 
+export const requirements = z.object({
+  required_uavs: z.number().int().positive().optional(),
+  allowed_models: z.array(z.string().trim().min(1).max(128)).optional(),
+  required_sensors: z.object({
+    rgb_mp: z.number().min(0).max(10000).optional(),
+    thermal_width_px: z.number().int().min(0).max(100000).optional(),
+    lidar_points_per_s: z.number().int().min(0).max(1e10).optional(),
+    multispectral_bands: z.number().int().min(0).max(10000).optional(),
+    rtk: z.boolean().optional(),
+  }).strict().optional(),
+});
+export type Requirements = z.infer<typeof requirements>;
+
 export const ParseRequestDto = z.object({
   /** 用户自然语言指令 */
   instruction: z.string().min(1, 'instruction 不能为空').max(2000),
@@ -16,6 +29,7 @@ export const ParseRequestDto = z.object({
   locations: z
     .array(
       z.object({
+        ...requirements.shape,
         x: z.number(),
         y: z.number(),
         /** 任务点高度 AGL（米）；前端按 10–120 m 真高带夹过 */
@@ -37,8 +51,8 @@ export const ParseRequestDto = z.object({
    * 默认 false：只做解析，返回可直接 POST 的报文。
    */
   execute: z.boolean().optional().default(false),
-  /** execute=true 或只想固定算法时使用（hungarian | auction | de | cw） */
-  algorithm: z.enum(['hungarian', 'auction', 'de', 'cw']).optional(),
+  /** execute=true 或只想固定算法时使用（默认自动使用 MPNN） */
+  algorithm: z.enum(['auto', 'mpnn_hungarian', 'mpnn_multi', 'mpnn_greedy', 'hungarian', 'auction', 'de', 'cw']).optional(),
 });
 
 export type ParseRequestInput = z.infer<typeof ParseRequestDto>;

@@ -96,11 +96,11 @@ def test_solve_accepts_node_payload_single_mode():
 
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["algorithm_used"] == "hungarian"
+    assert body["algorithm_used"] == "mpnn_hungarian"
     assert len(body["allocations"]) == 5
     assert body["unassigned_tasks"] == []
     assert body["strategy_report"]["rule"]["id"] == "R1"
-    # 回程代价未计入须显式告知调用方
+    # 告知调用方回程预留方式
     assert any("回程" in w for w in body["strategy_report"]["warnings"])
 
 
@@ -122,7 +122,7 @@ def test_solve_derives_scenario_when_all_null():
 
 
 def test_solve_multi_mode_with_stations_returns_recharge_plans():
-    """charging=true + stations 非空 → R3，CW/DE 挂能量层并回补给计划"""
+    """charging=true + stations 非空 → R3，返回 MPNN 航线能耗"""
     payload = _solve_payload(
         uavs=[_uav(0, 0.0, battery=120.0), _uav(1, 100.0, battery=120.0)],
         tasks=[_task(0, 300.0), _task(1, 400.0), _task(2, 500.0)],
@@ -141,7 +141,7 @@ def test_solve_multi_mode_with_stations_returns_recharge_plans():
 
 
 def test_solve_downgrades_on_small_time_budget():
-    """time_budget_ms < 1000 → R4 只跑 CW，报告标记降级"""
+    """时间预算不切换算法"""
     payload = _solve_payload(
         uavs=[_uav(0, 0.0)],
         tasks=[_task(0, 10.0), _task(1, 20.0)],
@@ -152,9 +152,9 @@ def test_solve_downgrades_on_small_time_budget():
 
     assert resp.status_code == 200, resp.text
     report = resp.json()["strategy_report"]
-    assert report["rule"]["id"] == "R4"
-    assert report["pipeline_degraded"] is True
-    assert [s["algorithm"] for s in report["stages"]] == ["cw"]
+    assert report["rule"]["id"] == "R2"
+    assert report["pipeline_degraded"] is False
+    assert [s["algorithm"] for s in report["stages"]] == ["mpnn_multi"]
 
 
 @pytest.mark.parametrize(

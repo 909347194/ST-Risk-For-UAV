@@ -98,6 +98,15 @@ async function buildEmitPlanTool(): Promise<Tool> {
               Type.Literal('urgent'),
             ]),
           ),
+          required_uavs: Type.Optional(Type.Integer({ minimum: 1, description: '同一个任务需要几架不同无人机，非机队总数' })),
+          allowed_models: Type.Optional(Type.Array(Type.String({ description: '允许的机型原名' }))),
+          required_sensors: Type.Optional(Type.Object({
+            rgb_mp: Type.Optional(Type.Number({ description: '可见光百万像素' })),
+            thermal_width_px: Type.Optional(Type.Integer({ description: '热成像横向像素' })),
+            lidar_points_per_s: Type.Optional(Type.Integer({ description: '激光雷达点/秒' })),
+            multispectral_bands: Type.Optional(Type.Integer({ description: '多光谱波段数' })),
+            rtk: Type.Optional(Type.Boolean()),
+          }, { additionalProperties: false })),
           payload_weight_kg: Type.Optional(Type.Number({ description: '所需载荷 kg' })),
           time_limit_sec: Type.Optional(Type.Number({ description: '时间限制秒' })),
           x: Type.Optional(

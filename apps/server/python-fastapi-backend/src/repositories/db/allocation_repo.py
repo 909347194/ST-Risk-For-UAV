@@ -32,7 +32,7 @@ class AllocationRunDbRepository:
                 params=params,
                 uav_count=uav_count,
                 task_count=task_count,
-                assigned_count=len(allocations),
+                assigned_count=len({a.task_id for a in allocations}),
                 unassigned_count=len(unassigned_task_ids),
                 unassigned_task_ids=list(unassigned_task_ids),
                 duration_ms=duration_ms,

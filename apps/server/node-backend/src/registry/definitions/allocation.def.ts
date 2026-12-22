@@ -10,7 +10,7 @@ export function allocationWorkerDefinition(python: AlgorithmClient): WorkerDefin
   return {
     capability: 'allocation.assign',
     workerType: 'allocation-worker',
-    description: '将任务分配给可用无人机（mpnn_hungarian/mpnn_greedy/hungarian/auction，算法在 Python 端），返回分配方案',
+    description: '将任务分配给可用无人机（auto/mpnn_multi/mpnn_hungarian/mpnn_greedy/hungarian/auction，算法在 Python 端），返回分配方案',
     runtimeFactory: () => new AllocationWorkerRuntime(python, allocationLoader),
   };
 }

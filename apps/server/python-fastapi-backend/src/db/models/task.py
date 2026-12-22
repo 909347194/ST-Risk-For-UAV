@@ -7,7 +7,7 @@ Task.time_limit: float | None 一致。Node 侧 Drizzle 模型写的 integer
 需要对齐到浮点。
 """
 
-from sqlalchemy import Column, String, Text, Float, DateTime, func
+from sqlalchemy import Column, Integer, String, Text, Float, DateTime, func
 from geoalchemy2 import Geometry
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy import ARRAY
@@ -19,6 +19,7 @@ class TaskModel(Base):
     __tablename__ = 'tasks'
 
     id = Column(String, primary_key=True)
+    required_uavs = Column(Integer, nullable=False, default=1, server_default="1")
     allowed_models = Column(ARRAY(Text), nullable=False, default=list, server_default='{}')
     required_sensors = Column(JSONB, nullable=False, default=dict, server_default='{}')
     #: 任务名（自然语言里的地名，如「色拉寺」）；历史行可为空

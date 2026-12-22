@@ -26,7 +26,7 @@ router = APIRouter()
 async def allocate_tasks(req: AllocateRequest) -> AllocateResponse:
     """提交任务分配请求
 
-    ``algorithm="auto"``（前端默认）时按场景自动挑：先一架一趟，机不够分才串飞。
+    ``algorithm="auto"``（前端默认）时使用 MPNN，先满足多机任务，再逐轮匹配可行航点。
     响应里的 ``algorithm_used`` 是**实际用的**算法，不是请求值。
     """
     get_task_registry().remember(req.tasks)

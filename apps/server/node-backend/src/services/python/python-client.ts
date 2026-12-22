@@ -42,6 +42,7 @@ export interface UavPayload {
 }
 /** Python `Task` 的 wire 形状。 */
 export interface TaskPayload {
+  required_uavs?: number;
   allowed_models?: string[];
   required_sensors?: SensorRatings;
   id: string;
@@ -55,6 +56,8 @@ export interface TaskAllocationPayload {
   uav_id: string;
   task_id: string;
   estimated_cost: number;
+  route_id?: string;
+  route_seq?: number;
 }
 export interface AllocateTasksRequest {
   /** 可用无人机完整对象（≥1）；字段对齐 Python `AllocateRequest.uavs: list[UAV]`。 */
@@ -68,6 +71,7 @@ export interface AllocateTasksResponse {
   allocations: TaskAllocationPayload[];
   /** 未能分配的任务 ID（无可行方案 = 全部；领域事实，不是错误）。 */
   unassigned_tasks: string[];
+  unassigned_reasons?: Record<string, string[]>;
   /** 实际使用的算法（必须回带，可追溯）。 */
   algorithm_used: string;
 }
@@ -128,9 +132,12 @@ const allocateTasksResponseSchema = z.object({
       uav_id: z.string(),
       task_id: z.string(),
       estimated_cost: z.number(),
+      route_id: z.string().optional(),
+      route_seq: z.number().optional(),
     }),
   ),
   unassigned_tasks: z.array(z.string()),
+  unassigned_reasons: z.record(z.string(), z.array(z.string())).optional(),
   algorithm_used: z.string(),
 });
 

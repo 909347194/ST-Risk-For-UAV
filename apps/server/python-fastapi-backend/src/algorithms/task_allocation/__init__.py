@@ -2,7 +2,7 @@
 
 两族算法并存：
 - 基线族：``hungarian`` / ``auction`` —— 只按距离×优先级算代价，不看适配性；
-- MPNN 族：``mpnn_hungarian`` / ``mpnn_greedy`` —— 先由成本感知适配性模型
+- MPNN 族：``mpnn_multi`` / ``mpnn_hungarian`` / ``mpnn_greedy`` —— 先由成本感知适配性模型
   给出得分矩阵与硬约束掩码，再做全局分配。
 
 论文里的"对照实验"就是这两族之间比，因此命名必须能一眼区分。
@@ -27,8 +27,9 @@ _MPNN_PARAMS_SCHEMA = {
 }
 
 
-def _mpnn_hungarian(uavs, tasks, **kwargs):
-    return allocate_with_mpnn(uavs, tasks, algorithm="mpnn_hungarian", params=kwargs)
+def _mpnn_routes(uavs, tasks, multi=False, **kwargs):
+    from src.mpnn.assignment.routes import dispatch
+    return dispatch(uavs, tasks, multi=multi, params=kwargs, sigma=kwargs.get("sigma"))[:2]
 
 
 def _mpnn_greedy(uavs, tasks, **kwargs):
@@ -36,6 +37,12 @@ def _mpnn_greedy(uavs, tasks, **kwargs):
 
 
 def _register() -> None:
+    register(
+        AlgorithmCategory.TASK_ALLOCATION, "mpnn_multi",
+        lambda uavs, tasks, **kw: _mpnn_routes(uavs, tasks, multi=True, **kw),
+        {"name": "mpnn_multi", "description": "MPNN 多轮匹配与受约束串飞",
+         "params_schema": {"weights": _MPNN_PARAMS_SCHEMA["weights"]}},
+    )
     register(
         AlgorithmCategory.TASK_ALLOCATION,
         "hungarian",
@@ -99,11 +106,11 @@ def _register() -> None:
     register(
         AlgorithmCategory.TASK_ALLOCATION,
         "mpnn_hungarian",
-        _mpnn_hungarian,
+        _mpnn_routes,
         {
             "name": "mpnn_hungarian",
             "description": "成本感知 MPNN 适配性评估 + 匈牙利全局分配（本研究主方案）",
-            "params_schema": _MPNN_PARAMS_SCHEMA,
+            "params_schema": {"weights": _MPNN_PARAMS_SCHEMA["weights"]},
         },
     )
     register(

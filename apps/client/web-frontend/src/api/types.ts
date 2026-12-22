@@ -130,6 +130,9 @@ export interface PoiHit {
 }
 
 export interface ParsedTask {
+  required_uavs?: number;
+  allowed_models?: string[];
+  required_sensors?: SensorRatings;
   id: string;
   name: string;
   place: string | null;
@@ -163,6 +166,8 @@ export interface CraftAssignment {
 
 export interface AllocateRequestPayload {
   uavs: Array<{
+    airframe_model?: string | null;
+    sensors?: SensorRatings;
     id: string;
     position: { x: number; y: number; z: number };
     speed: number;
@@ -175,6 +180,9 @@ export interface AllocateRequestPayload {
     position: { x: number; y: number; z: number };
     priority: string;
     payload_weight: number;
+    required_uavs?: number;
+    allowed_models?: string[];
+    required_sensors?: SensorRatings;
     time_limit: number | null;
   }>;
   stations: Array<{ id: string; position: { x: number; y: number; z: number }; power: number; slots: number }>;

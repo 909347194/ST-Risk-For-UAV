@@ -57,7 +57,7 @@ def normalize(
         warnings.append("charging 声明与数据不一致,已按数据修正")
 
     if scenario.return_mode in ("depot", "nest"):
-        warnings.append("回程代价未计入,按开放路线求解")
+        warnings.append("分配已按回程预留电量，具体返航路径仍需规划")
     return scenario, inferred, warnings
 
 
@@ -75,7 +75,7 @@ class Pipeline:
     downgraded: bool = False
 
 
-def route(
+def route_legacy(
     scenario: ScenarioDescriptor,
     stations: list[ChargingStation],
     params: dict | None = None,

@@ -15,6 +15,13 @@
       "when": 1797915339472,
       "tag": "0001_sensor_capabilities",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797915339473,
+      "tag": "0002_task_fleet",
+      "breakpoints": true
     }
   ]
 }

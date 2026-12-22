@@ -131,7 +131,7 @@ class MPNNPipeline:
                     uav_id=graph.uav_ids[i],
                     task_id=graph.task_ids[j],
                     utility=float(prediction.utility[i, j]),
-                    cost=self._pair_cost(graph, prediction, i, j),
+                    cost=self.pair_cost(graph, prediction, i, j),
                 )
             )
 
@@ -182,7 +182,7 @@ class MPNNPipeline:
 
             raise MPNNRequestError(f"未知求解器: {self.options.solver}") from exc
 
-    def _pair_cost(self, graph: GraphSample, prediction: AdaptationPrediction, i: int, j: int) -> float:
+    def pair_cost(self, graph: GraphSample, prediction: AdaptationPrediction, i: int, j: int) -> float:
         """estimated_cost 对外语义 = 综合代价（非负），与 utility 分开汇报。"""
         refs = self.config.refs
         w = self.config.weights

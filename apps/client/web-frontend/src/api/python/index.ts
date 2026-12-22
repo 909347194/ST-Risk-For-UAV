@@ -9,6 +9,7 @@ const http = createHttpClient('/api/python', 120000);
 
 export interface TaskPayload {
   required_sensors?: SensorRatings;
+  required_uavs?: number;
   allowed_models?: string[];
   id: string;
   position: { x: number; y: number; z: number };

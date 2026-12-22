@@ -83,7 +83,7 @@ def test_normalize_return_mode_warns():
     tasks = [_task(10)]
     s, _, warnings = normalize(uavs, tasks, [], ScenarioDescriptor(return_mode="depot"))
     assert s.return_mode == "depot"
-    assert any("回程代价未计入" in w for w in warnings)
+    assert any("回程预留电量" in w for w in warnings)
 
 
 def test_normalize_infers_heterogeneous_and_priority_mix():
@@ -100,7 +100,7 @@ def test_budget_constant():
 
 # ── 规则表路由 ──
 
-from src.services.strategy.router import route
+from src.services.strategy.router import route_legacy as route
 
 
 def test_route_r1_single_access():
@@ -177,7 +177,7 @@ def test_pipeline_multi_runs_cw_then_de_with_warm_start(monkeypatch):
     calls = _spy_get_algorithm(monkeypatch)
     uavs = [_uav(0), _uav(100, "uav-1")]
     tasks = [_task(10), _task(90, "task-1"), _task(200, "task-2"), _task(300, "task-3")]
-    allocations, unassigned, plans, report, algo = pipeline_mod.run(
+    allocations, unassigned, plans, report, algo = pipeline_mod.run_legacy(
         uavs, tasks, [], ScenarioDescriptor(access_mode="multi"), None
     )
     assert algo == "de"
@@ -196,7 +196,7 @@ def test_pipeline_single_heterogeneous_prefilters(monkeypatch):
     calls = _spy_get_algorithm(monkeypatch)
     uavs = [_uav(0, payload=5.0), _uav(100, "uav-1", payload=5.0)]
     tasks = [_task(10, pw=10.0), _task(90, "task-1", pw=1.0)]  # task-0 载荷超限,两机均不可行
-    allocations, unassigned, plans, report, algo = pipeline_mod.run(
+    allocations, unassigned, plans, report, algo = pipeline_mod.run_legacy(
         uavs, tasks, [], ScenarioDescriptor(access_mode="single", heterogeneous=True), None
     )
     assert algo == "hungarian"
@@ -213,7 +213,7 @@ def test_pipeline_single_heterogeneous_drops_useless_uav(monkeypatch):
     calls = _spy_get_algorithm(monkeypatch)
     uavs = [_uav(0, payload=0.5), _uav(100, "uav-1", payload=5.0)]
     tasks = [_task(10, pw=3.0), _task(90, "task-1", pw=3.0)]  # uav-0 载荷不足,两任务均不可行
-    allocations, unassigned, plans, report, algo = pipeline_mod.run(
+    allocations, unassigned, plans, report, algo = pipeline_mod.run_legacy(
         uavs, tasks, [], ScenarioDescriptor(access_mode="single", heterogeneous=True), None
     )
     assert algo == "hungarian"
@@ -243,7 +243,7 @@ def test_pipeline_single_heterogeneous_partial_matching(monkeypatch):
         _task(20, "task-1", pw=2.0, priority="low"),  # 仅 uav-0 可行
         _task(110, "task-2", pw=1.0, priority="low"),  # 全部可行
     ]
-    allocations, unassigned, plans, report, algo = pipeline_mod.run(
+    allocations, unassigned, plans, report, algo = pipeline_mod.run_legacy(
         uavs, tasks, [], ScenarioDescriptor(access_mode="single", heterogeneous=True), None
     )
     assert algo == "hungarian"
@@ -260,7 +260,7 @@ def test_pipeline_budget_downgrades_to_cw_only(monkeypatch):
     calls = _spy_get_algorithm(monkeypatch)
     uavs = [_uav(0), _uav(100, "uav-1")]
     tasks = [_task(10), _task(90, "task-1"), _task(200, "task-2")]
-    allocations, unassigned, plans, report, algo = pipeline_mod.run(
+    allocations, unassigned, plans, report, algo = pipeline_mod.run_legacy(
         uavs, tasks, [],
         ScenarioDescriptor(access_mode="multi", time_budget_ms=1.0), None,
     )
@@ -285,7 +285,7 @@ def test_pipeline_de_failure_degrades_to_cw(monkeypatch):
     monkeypatch.setattr(pipeline_mod, "get_algorithm", spy)
     uavs = [_uav(0), _uav(100, "uav-1")]
     tasks = [_task(10), _task(90, "task-1"), _task(200, "task-2")]
-    allocations, unassigned, plans, report, algo = pipeline_mod.run(
+    allocations, unassigned, plans, report, algo = pipeline_mod.run_legacy(
         uavs, tasks, [], ScenarioDescriptor(access_mode="multi"), None
     )
     assert algo == "cw"
@@ -311,7 +311,7 @@ def test_pipeline_cw_failure_raises(monkeypatch):
     uavs = [_uav(0), _uav(100, "uav-1")]
     tasks = [_task(10), _task(90, "task-1")]
     with pytest.raises(ValueError, match="cw"):
-        pipeline_mod.run(uavs, tasks, [], ScenarioDescriptor(access_mode="multi"), None)
+        pipeline_mod.run_legacy(uavs, tasks, [], ScenarioDescriptor(access_mode="multi"), None)
 
 
 def test_pipeline_multi_with_stations_returns_plans(monkeypatch):
@@ -319,7 +319,7 @@ def test_pipeline_multi_with_stations_returns_plans(monkeypatch):
     uavs = [_uav(0)]
     tasks = [_task(400, "task-0")]
     stations = [ChargingStation(id="S", position=Position(x=200, y=0), power=700.0)]
-    allocations, unassigned, plans, report, algo = pipeline_mod.run(
+    allocations, unassigned, plans, report, algo = pipeline_mod.run_legacy(
         uavs, tasks, stations, ScenarioDescriptor(access_mode="multi", charging=True), None
     )
     assert report.rule["id"] == "R3"
@@ -368,12 +368,12 @@ def _solve_payload() -> dict:
 
 def test_solve_service_returns_full_response():
     from src.domain.models import UAV as U, Task as T, ChargingStation as CS
-    uavs = [U(id="uav-1", position=Position(x=0, y=0), speed=10.0, max_payload=5.0, battery=100.0)]
+    uavs = [U(id="uav-1", position=Position(x=0, y=0), speed=10.0, max_payload=5.0, battery=200.0)]
     tasks = [T(id="task-1", position=Position(x=400, y=0), payload_weight=1.0, priority=TaskPriority("low"))]
     stations = [CS(id="S", position=Position(x=200, y=0), power=700.0)]
     resp = solve(uavs, tasks, stations=stations, scenario={"access_mode": "multi"})
     assert resp.strategy_report.rule["id"] == "R3"
-    assert resp.algorithm_used in ("cw", "de")
+    assert resp.algorithm_used == "mpnn_multi"
     assert resp.recharge_plans != []
 
 
@@ -382,7 +382,7 @@ def test_solve_api_multi_with_stations():
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["strategy_report"]["rule"]["id"] == "R3"
-    assert len(body["strategy_report"]["stages"]) == 2
+    assert len(body["strategy_report"]["stages"]) == 1
     assert body["recharge_plans"] != []
 
 
@@ -394,11 +394,11 @@ def test_solve_api_rejects_cooperative():
     assert "协同" in r.json()["detail"]
 
 
-def test_solve_api_budget_downgrades():
+def test_solve_api_budget_keeps_mpnn():
     payload = _solve_payload()
     payload["scenario"] = {"access_mode": "multi", "time_budget_ms": 1.0}
     r = _api(payload)
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["strategy_report"]["pipeline_degraded"] is True
+    assert body["strategy_report"]["pipeline_degraded"] is False
     assert len(body["strategy_report"]["stages"]) == 1

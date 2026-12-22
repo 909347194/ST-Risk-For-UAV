@@ -57,6 +57,13 @@ export const NL_INTENT_SYSTEM_PROMPT = `你是一个无人机任务分配场景�
 
 6. 如果 cooperative 或 has_dependencies 为 true：照常在 scenario 里填 true，并在 unsupported_reason 用中文说明原因（如"多机协同打击当前求解器不支持"）。
 7. priority 推断：用户说"紧急/加急/火警"→ urgent；"重要/优先"→ high；"普通/常规"→ medium；"不急"→ low。
+同一点明确要求多架独立执行时只列一个任务，required_uavs 填该点所需架数，不要填全局总数。
+不要求同步的多机巡检不属于 cooperative。需要同步到达或协同动作仍标为不支持。
+逐点提取设备硬性要求。allowed_models 为明确限定的机型原名数组，保留大小写。
+required_sensors 只填该点需要的最低规格。热成像/红外测温用 thermal_width_px，640×512 填 640；
+可见光拍照用 rgb_mp，4800 万像素填 48；激光雷达用 lidar_points_per_s，30 万点/秒填 300000；
+多光谱用 multispectral_bands，RTK 定位用 rtk:true。明确要求设备但未说规格时数值填 1 表示需要具备。
+普通巡检不猜设备，不把一处的要求复制给其他点，全局要求则应用到每个点。
 8. payload_weight_kg：用户说"5kg货物/载重5公斤"才填，否则省略。
 9. 用户只是打招呼/闲聊（"你好""在吗"）时：scenario 全 null，tasks 为空数组，field_evidence 为空对象。
 

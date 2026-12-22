@@ -92,7 +92,7 @@ def _allocations_to_individual(
     return gene
 
 
-def run(
+def run_legacy(
     uavs: list[UAV],
     tasks: list[Task],
     stations: list[ChargingStation],
@@ -105,7 +105,7 @@ def run(
     DE 阶段 ValueError → 降级返回 CW 结果(§6.5)。
     """
     scenario_norm, inferred, norm_warnings = router.normalize(uavs, tasks, stations, scenario)
-    pipeline = router.route(scenario_norm, stations, params)
+    pipeline = router.route_legacy(scenario_norm, stations, params)
 
     t0 = time.perf_counter()
     stages_out: list[StageOut] = []
@@ -198,3 +198,42 @@ def run(
         total_duration_ms=round((time.perf_counter() - t0) * 1000, 2),
     )
     return allocs, unassigned, plans, report, algorithm_used
+
+
+def run(uavs, tasks, stations, scenario, params):
+    """Use the same allocation service as /tasks/allocate; keep legacy routing for comparisons."""
+    from src.services.task_allocation.service import allocate_full
+
+    started = time.perf_counter()
+    mode = scenario.access_mode if scenario else None
+    normalized, inferred, warnings = router.normalize(uavs, tasks, stations, scenario)
+    if mode is None and any(t.required_uavs > 1 for t in tasks):
+        normalized.access_mode = "multi"
+    single = normalized.access_mode == "single"
+    algorithm = "mpnn_hungarian" if single else "mpnn_multi"
+    allocations, missing, plans, sorties, reasons = allocate_full(
+        uavs, tasks, algorithm, params, stations, (params or {}).get("sigma")
+    )
+    for tid in missing:
+        warnings.append(f"{tid} 未分配（能力预过滤与航线约束）：" + "；".join(reasons[tid]))
+    if stations:
+        # These routes are feasible on the initial charge including the return leg.
+        warnings.append("MPNN 仅安排单次电量可往返的航线，未规划中途补电")
+        plans = [
+            RechargePlan(uav_id=s.uav_id, total_time=s.total_duration,
+                         total_energy=s.total_energy, feasible=s.feasible)
+            for s in sorties
+        ]
+    duration = round((time.perf_counter() - started) * 1000, 2)
+    if normalized.time_budget_ms is not None and duration > normalized.time_budget_ms:
+        warnings.append("实际分配耗时超过请求的时间预算")
+    purpose = "MPNN 评分与一对一匹配" if single else "MPNN 评分、多机组队与多轮匹配"
+    report = StrategyReport(
+        scenario=normalized, inferred_fields=inferred, warnings=warnings,
+        rule={"id": "R1" if single else ("R3" if stations else "R2"),
+              "condition": f"access_mode={normalized.access_mode}",
+              "pipeline": [algorithm], "rationale": purpose},
+        stages=[StageOut(algorithm=algorithm, purpose=purpose, duration_ms=duration)],
+        total_duration_ms=duration,
+    )
+    return allocations, missing, plans, report, algorithm

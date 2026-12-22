@@ -10,6 +10,7 @@ import asyncio
 import math
 import time
 
+from src.mpnn import MPNNError
 from fastapi import APIRouter, HTTPException
 
 from src.algorithms.path_planning._common import (
@@ -174,6 +175,8 @@ async def solve(req: SolveRequest) -> SolveResponse:
             scenario=req.scenario,
             params=req.params,
         )
+    except MPNNError as exc:
+        raise HTTPException(status_code=exc.http_status, detail={"code": exc.code, "message": str(exc)}) from exc
     # 场景不支持（协同/任务依赖）、时间预算非法、算法参数非法 — 均为客户端错误
     except (AlgorithmNotFoundError, ValueError) as e:
         raise HTTPException(status_code=400, detail=str(e))

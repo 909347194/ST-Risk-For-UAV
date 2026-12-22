@@ -15,6 +15,7 @@ import type {
   PlanRouteResult,
   Uav,
 } from '@/api/types';
+import { isDirectRoute } from '../lib/missionIntent';
 import { useFleetStore } from './fleet';
 import { useSessionStore } from './session';
 import { localToLonLat, lonLatToLocal } from '../lib/geo';
@@ -165,7 +166,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
      * 不给用户选——用户选它会直接改变"有几个点去不了"，那不是用户该承担的决定。
      * 只有用户在话里明确点名算法（"用匈牙利"）时才按他说的走。
      */
-    allocationAlgorithm: 'auto' as 'auto' | 'hungarian' | 'auction' | 'de' | 'cw',
+    allocationAlgorithm: 'auto' as 'auto' | 'mpnn_hungarian' | 'mpnn_multi' | 'hungarian' | 'auction' | 'de' | 'cw',
     speed: 12,
     searchMargin: 150,
     taskId: 'task-01',
@@ -505,6 +506,12 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     const uav = fleet.uavs.find((u) => u.id === id);
     if (!uav) return null;
     return localToLonLat(uav.position.x, uav.position.y, fleet.frame);
+  }
+
+  function missionStart(id: string) {
+    const start = uavLonLat(id);
+    if (!start) throw new Error(`无法获取 ${id} 的起飞位置，请刷新机队并检查空域坐标`);
+    return start;
   }
 
   /** 把 NL 解析出的任务压成一句短标题：优先用地名，去掉「起飞/抵达/任务」这类后缀 */
@@ -860,6 +867,9 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         priority: base?.priority ?? 'medium',
         // 弹框里用户确认/改过的载荷优先，其次才是解析原值
         payload_weight: loc.payload_weight ?? base?.payload_weight ?? 0,
+        required_uavs: base?.required_uavs,
+        allowed_models: base?.allowed_models,
+        required_sensors: base?.required_sensors,
         time_limit: base?.time_limit ?? null,
         positionSource: 'caller',
         coordinateMissing: false,
@@ -870,7 +880,10 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       tasks,
       request: {
         ...parsed.request,
-        tasks: tasks.map(({ id, position, priority, payload_weight, time_limit }) => ({
+        tasks: tasks.map(({ id, position, priority, payload_weight, time_limit, required_uavs, allowed_models, required_sensors }) => ({
+          required_uavs,
+          allowed_models,
+          required_sensors,
           id,
           position,
           priority,
@@ -1134,6 +1147,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
 
   async function runAllocation(req: {
     uavs: Uav[];
+    params?: Record<string, unknown> | null;
     tasks: Array<{
       id: string;
       position: { x: number; y: number; z: number };
@@ -1155,6 +1169,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
           uavs: req.uavs,
           tasks: req.tasks,
           algorithm: req.algorithm ?? draft.allocationAlgorithm,
+          params: req.params,
           stations: req.stations ?? [],
           energy_strategy: req.energy_strategy ?? 'none',
           require_all_uavs: req.require_all_uavs ?? false,
@@ -1431,14 +1446,12 @@ export const useMissionStore = defineStore('workspace-mission', () => {
 
   /** 走哪条流：多机编队 > 单机巡回 > 任务分配 > 航线规划 */
   async function dispatchFlow(text: string, parsed: ParseResult, alt: number) {
-    const wantsAllocation =
-      /(分配|派|调度|几架|架次|运力)/.test(text) && !/(航线|规划|航迹)/.test(text);
     const crafts = parsed.crafts ?? [];
     if (crafts.some((c) => c.tasks.length >= 2)) await fleetFlow(text, parsed, alt);
     else if (crafts.length > 0) await allocationFlow(text, parsed, alt);
     else if (parsed.singleCraftTour) await tourFlow(text, parsed, alt);
-    else if (wantsAllocation) await allocationFlow(text, parsed, alt);
-    else await planFlow(text, parsed, alt);
+    else if (isDirectRoute(text, parsed.tasks)) await planFlow(text, parsed, alt);
+    else await allocationFlow(text, parsed, alt);
   }
 
   async function planFlow(text: string, parsed: ParseResult, altOverride?: number) {
@@ -1446,16 +1459,10 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     const fleet = useFleetStore();
 
     const usable = usableTasks(parsed);
-    if (usable.length === 0) {
-      throw new Error('没有从这句话里识别到任务点，试试「从布达拉宫飞往八廓街，80 米」。');
-    }
 
-    // 只说了目的地时，起点取有机可飞的那一架，不再回落到固定在布达拉宫的默认点
-    let start = preferredStartLonLat() ?? { ...DEFAULT_START };
-    const last = usable[usable.length - 1];
-    if (usable.length >= 2) {
-      start = { lon: usable[0].lon, lat: usable[0].lat };
-    }
+    if (usable.length !== 2) throw new Error('点对点规划需要明确的起点和终点');
+    const start = { lon: usable[0].lon, lat: usable[0].lat };
+    const last = usable[1];
     const goal = { lon: last.lon, lat: last.lat };
 
     const alt = clampAlt(altOverride ?? altitudeFromText(text) ?? draft.flightAltitude);
@@ -1643,7 +1650,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       returnHome,
       usable.reduce((sum, { task }) => sum + (task.payload_weight ?? 1), 0),
     );
-    const start = uavLonLat(assignee.id) ?? preferredStartLonLat() ?? { ...DEFAULT_START };
+    const start = missionStart(assignee.id);
 
     const guard = spaceGuard();
     busy.value = 'plan';
@@ -1826,7 +1833,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         }));
         const cruiseAlt = alt;
         const assigneeId = craft.uavId || fleet.selectedUavId || fleet.uavs[0]?.id || 'uav-01';
-        const start = uavLonLat(assigneeId) ?? preferredStartLonLat() ?? { ...DEFAULT_START };
+        const start = missionStart(assigneeId);
         const returnHome = craft.returnHome !== false;
 
         markPlanRunning(ci);
@@ -1978,11 +1985,13 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     }));
     focus.value = { lon: usable[0].lon, lat: usable[0].lat, alt: 2600, ts: Date.now() };
 
-    // 话里没点名算法时，用界面上选中的那个，而不是永远 hungarian
+    // 自动模式沿用 Node 识别的一对一或多任务约束。
     const explicitAlgorithm = /(匈牙利|拍卖|蚁群|差分|hungarian|auction|\bcw\b|\bde\b)/i.test(text);
-    const algorithm = explicitAlgorithm ? parsed.request.algorithm : draft.allocationAlgorithm;
+    const algorithm = explicitAlgorithm || draft.allocationAlgorithm === 'auto'
+      ? parsed.request.algorithm : draft.allocationAlgorithm;
 
     // 用户点名了「哪架飞哪些点」：直接按后端的锁定结果记账，不再让分配器换机
+    const mpnn = ['auto', 'mpnn_hungarian', 'mpnn_multi'].includes(algorithm);
     const locked = parsed.crafts && parsed.crafts.length > 0 ? parsed.crafts : null;
     const result: AllocationResult = locked
       ? {
@@ -1994,14 +2003,15 @@ export const useMissionStore = defineStore('workspace-mission', () => {
           recharge_plans: [],
         }
       : await runAllocation({
-          uavs: parsed.request.uavs as unknown as Uav[],
+          uavs: (mpnn ? parsed.request.uavs : parsed.request.uavs.slice(0, parsed.fleetSize)) as unknown as Uav[],
+          params: mpnn ? parsed.request.params : undefined,
           tasks: parsed.request.tasks,
           algorithm,
           stations: parsed.request.stations,
           energy_strategy: parsed.request.energy_strategy,
           // 用户说了"派 N 架"：N 架都要出勤。cw/de 会把多点串给同一架、
           // 让其它机闲置，看起来像"只派了两架"。
-          require_all_uavs: Boolean(parsed.fleetSize),
+          require_all_uavs: parsed.uavCount != null,
         });
 
     // 已经切到别的对话：分配结果只记回原对话，不建当前任务卡
@@ -2091,12 +2101,12 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         markPlanDone(i, false);
         continue;
       }
-      const start = uavLonLat(s.uav_id) ?? preferredStartLonLat() ?? { ...draft.start };
       const alt = clampAlt(altOverride ?? items[0].task.position.z ?? draft.flightAltitude);
       const stops = items.map(stopOf);
       const title = `${s.uav_id}：${items.map((x) => x.task.name).join(' → ')}`;
       markPlanRunning(i);
       try {
+        const start = missionStart(s.uav_id);
         const res = await nodeApi.planRoute({
           modelId: fleet.modelId,
           uavId: s.uav_id,
@@ -2129,7 +2139,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
           }),
         );
         planned.push(
-          `${s.uav_id} → ${items.map((x) => x.task.name).join(' → ')} → 返航｜${fmtDistance(route.totalDistance)} · ${route.waypointCount} 航点`,
+          `${s.uav_id} 从起飞点出发 → ${items.map((x) => x.task.name).join(' → ')} → 返航｜${fmtDistance(route.totalDistance)} · ${route.waypointCount} 航点`,
         );
       } catch (err) {
         // 取消：直接抛出去，由上层统一回滚——不能记成"这一架未规划"
@@ -2228,15 +2238,14 @@ export const useMissionStore = defineStore('workspace-mission', () => {
     }
     const notes = [...duplicateNotes, ...(imbalanceNote ? [imbalanceNote] : [])];
 
-    // ③ 点名 N 架却只派出 M 架（「派两架去大昭寺」只有 1 个点）：
-    //    一架机一趟，点不够时多的机没有任务可飞——不说清楚像系统没听见。
     const mentioned = parsed.uavCount ?? null;
-    if (mentioned !== null && mentioned > sorties.length) {
-      notes.push(
-        `你点名 ${mentioned} 架，实际只派出 ${sorties.length} 架：` +
-          `任务点共 ${usable.length} 个，分配器按「一架机一趟」派，点不够时多的机没有任务可飞；` +
-          '要让每架都出勤，请说清「第 1 架去 A、第 2 架去 B」。',
-      );
+    const deployed = new Set(sorties.map(s => s.uav_id)).size;
+    if (mentioned !== null && mentioned > deployed) {
+      const slots = parsed.request.tasks.reduce((sum, t) => sum + (t.required_uavs ?? 1), 0);
+      const explanation = slots < mentioned
+        ? `任务只需要 ${slots} 个出勤名额。`
+        : `本次方案未满足出勤数量，请检查可用机型、设备、载荷、电量和时限。`;
+      notes.push(`要求派出 ${mentioned} 架，方案安排了 ${deployed} 架。${explanation}`);
     }
 
     // 解析阶段的提示（idle 机不够、点名架数没落实等）以前在这条分支里被丢掉了，
@@ -2246,7 +2255,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
 
     // 区分「用户要求的点数」与「实际分出去的点数」：原来写成「4 个点」会把
     // 3 个未分配的点也算进去，读起来像四个都投完了。
-    const assignedCount = result.allocations.length;
+    const assignedCount = new Set(result.allocations.map(a => a.task_id)).size;
     const unassignedCount = result.unassigned_tasks.length;
     const countText =
       unassignedCount > 0
@@ -2254,7 +2263,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
         : `${assignedCount} 个点`;
     session.pushMessage(
       'assistant',
-      `已生成方案：${sorties.length} 架机、${countText}，${algoText}。\n` +
+      `已生成方案：${deployed} 架机、${countText}，${algoText}。\n` +
         (planned.length > 0 ? `已生成航线：\n${planned.join('\n')}` : '没有生成任何航线。') +
         (failures.length > 0 ? `\n未规划：\n${failures.join('\n')}` : '') +
         (notes.length > 0 ? `\n${notes.join('\n')}` : '') +

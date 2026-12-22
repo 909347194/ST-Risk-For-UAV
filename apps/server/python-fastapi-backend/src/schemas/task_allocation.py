@@ -12,7 +12,7 @@ class AllocateRequest(BaseModel):
     """任务分配请求"""
     uavs: list[UAV] = Field(min_length=1, description="可用无人机列表")
     tasks: list[Task] = Field(min_length=1, description="待分配任务列表")
-    algorithm: str = Field(default="hungarian", description="分配算法")
+    algorithm: str = Field(default="auto", description="分配算法")
     params: dict | None = Field(default=None, description="算法参数")
     stations: list[ChargingStation] = Field(default_factory=list, description="充电站列表（仅 cw/de 使用）")
     sigma: float | None = Field(default=None, gt=0, description="安全余量 (Wh)，缺省 0.1×电池")

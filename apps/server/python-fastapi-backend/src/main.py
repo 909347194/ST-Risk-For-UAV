@@ -63,6 +63,17 @@ async def lifespan(application: FastAPI):
     import os
     port = int(os.environ.get("PYTHON_API_PORT", os.environ.get("PORT", 8000)))
 
+    if settings.repository_backend == "db":
+        from src.db.engine import engine
+
+        if engine.url.host in {"localhost", "127.0.0.1", "::1"} and engine.url.database == "st_risk":
+            from src.db.fleet_schema import upgrade_fleet
+
+            async with engine.begin() as connection:
+                upgraded = await connection.run_sync(upgrade_fleet)
+            if upgraded:
+                _log("[OK] Local fleet and task schema upgraded to 35a7e0da82cc.")
+
     _print_info(port, settings.debug)
 
     # ── startup 完成，进入运行阶段 ──

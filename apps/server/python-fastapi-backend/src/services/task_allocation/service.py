@@ -3,7 +3,7 @@
 from src.domain.models import UAV, Task, TaskAllocation, SortiePlan
 from src.algorithms import get_algorithm, list_algorithms, AlgorithmCategory
 from src.algorithms.task_allocation._common import (
-    capability_mask,
+
     capability_reasons,
     merge_same_uav_routes,
     spread_to_all_uavs,
@@ -35,6 +35,8 @@ def _run(
     stations / sigma / energy_strategy 透传给所有算法;
     hungarian/auction 通过 **kwargs 吸收忽略。
     """
+    if algorithm != "mpnn_multi" and any(t.required_uavs > 1 for t in tasks):
+        raise ValueError("required_uavs > 1 需要 auto 或 mpnn_multi")
     algo_fn = get_algorithm(AlgorithmCategory.TASK_ALLOCATION, algorithm)
     kwargs = dict(params or {})
     kwargs["stations"] = stations or []
@@ -57,7 +59,7 @@ def _run(
 def allocate(
     uavs: list[UAV],
     tasks: list[Task],
-    algorithm: str = "hungarian",
+    algorithm: str = "mpnn_multi",
     params: dict | None = None,
 ) -> tuple[list[TaskAllocation], list[str]]:
     """执行任务分配,返回 (分配结果, 未分配任务 ID)。签名与行为保持向后兼容。"""
@@ -68,7 +70,7 @@ def allocate(
 def allocate_with_plans(
     uavs: list[UAV],
     tasks: list[Task],
-    algorithm: str = "hungarian",
+    algorithm: str = "mpnn_multi",
     params: dict | None = None,
     stations: list | None = None,
     sigma: float | None = None,
@@ -178,7 +180,7 @@ def build_unassigned_reasons(
 def allocate_full(
     uavs: list[UAV],
     tasks: list[Task],
-    algorithm: str = "hungarian",
+    algorithm: str = "mpnn_multi",
     params: dict | None = None,
     stations: list | None = None,
     sigma: float | None = None,
@@ -195,6 +197,16 @@ def allocate_full(
     ``merge_routes``: 把同一架机的多条路线并成一趟（电量/载荷允许时），
     避免出现"3 架机出 4 条航线"。
     """
+    if algorithm in ("mpnn_hungarian", "mpnn_multi"):
+        from src.mpnn.assignment.routes import dispatch
+        _resolve_strategy(algorithm, energy_strategy)
+        allocations, unassigned, reasons, epm = dispatch(
+            uavs, tasks, multi=algorithm == "mpnn_multi", params=params, sigma=sigma,
+            require_all_uavs=require_all_uavs,
+        )
+        sorties = build_sorties(uavs, tasks, allocations, energy_per_meter=epm)
+        return allocations, unassigned, [], sorties, reasons
+
     allocations, unassigned, plans = _run(
         uavs, tasks, algorithm, params, stations, sigma, energy_strategy
     )
@@ -221,47 +233,8 @@ def allocate_auto(
     energy_strategy: str = "auto",
     require_all_uavs: bool = True,
 ) -> tuple[str, list[TaskAllocation], list[str], list[RechargePlan], list[SortiePlan], dict[str, list[str]]]:
-    """按场景自动挑算法，返回 (实际用的算法, 分配, 未分配, 补给, 架次, 原因)
-
-    规则只有一条，但按**结果**判断而不是按名字猜：
-
-    1. 先用 ``hungarian``（一架机一趟，最快也最可解释）；
-    2. 如果剩下任务，先看它们是不是**谁都飞不了**——那是载荷/电量/时限的硬约束，
-       串飞只会更糟，直接保留 hungarian 的结论并如实报原因；
-    3. 只有"有机能飞、只是机不够分"（运力不足）时，才换 ``cw`` 串飞；
-       串飞后未分配更少才采纳，否则仍用 hungarian。
-
-    这样用户不需要理解"差分进化"是什么，也不必为选错算法负责：能派满就派满，
-    派不满就给出逐机原因。
-    """
-    epm = float((params or {}).get("energy_per_meter", 0.1))
-
-    def run(algorithm: str):
-        return allocate_full(
-            uavs, tasks, algorithm, params, stations, sigma,
-            energy_strategy, require_all_uavs, merge_routes=True,
-        )
-
-    allocations, unassigned, plans, sorties, reasons = run("hungarian")
-    if not unassigned:
-        return "hungarian", allocations, unassigned, plans, sorties, reasons
-
-    # 剩下的是不是硬约束不可行？只要有一个点"有机能飞"，就值得试串飞
-    task_idx = {t.id: j for j, t in enumerate(tasks)}
-    mask = capability_mask(
-        uavs, tasks,
-        energy_per_meter=epm,
-        payload_margin_ratio=params.get("payload_margin_ratio", 0.1) if params else 0.1,
-    )
-    capacity_bound = any(
-        mask[:, task_idx[tid]].any()
-        for tid in unassigned
-        if tid in task_idx
-    )
-    if not capacity_bound:
-        return "hungarian", allocations, unassigned, plans, sorties, reasons
-
-    cw_alloc, cw_unassigned, cw_plans, cw_sorties, cw_reasons = run("cw")
-    if len(cw_unassigned) < len(unassigned):
-        return "cw", cw_alloc, cw_unassigned, cw_plans, cw_sorties, cw_reasons
-    return "hungarian", allocations, unassigned, plans, sorties, reasons
+    """Auto allows further rounds if one-to-one coverage is insufficient."""
+    result = allocate_full(uavs, tasks, "mpnn_multi", params, stations, sigma,
+                           energy_strategy, require_all_uavs)
+    used = "mpnn_multi" if any(t.required_uavs > 1 for t in tasks) or any(a.route_seq for a in result[0]) else "mpnn_hungarian"
+    return used, *result

@@ -62,6 +62,7 @@ class Task(BaseModel):
     """任务"""
     id: str
     position: Position
+    required_uavs: int = Field(default=1, ge=1, strict=True)
     allowed_models: list[ModelName] = Field(default_factory=list)
     required_sensors: Sensors = Field(default_factory=Sensors)
     priority: TaskPriority = TaskPriority.MEDIUM

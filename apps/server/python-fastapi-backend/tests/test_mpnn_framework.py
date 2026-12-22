@@ -242,7 +242,7 @@ def test_node_allocate_payload_with_mpnn_algorithm(client: TestClient) -> None:
 
 def test_node_allocate_payload_with_legacy_algorithm(client: TestClient) -> None:
     """旧算法不能因为新增 MPNN 而回归。"""
-    resp = client.post("/api/v1/tasks/allocate", json=NODE_ALLOCATE_BODY)
+    resp = client.post("/api/v1/tasks/allocate", json={**NODE_ALLOCATE_BODY, "algorithm": "hungarian"})
     assert resp.status_code == 200
     assert resp.json()["algorithm_used"] == "hungarian"
 
