@@ -33,7 +33,7 @@ class GraphDataset(Dataset[dict[str, torch.Tensor]]):
         *,
         profile: str = "default",
         base_seed: int = 0,
-        noise: float = 0.02,
+        noise: float = 0.0,
     ) -> None:
         self.size = size
         self.config = config
@@ -47,6 +47,8 @@ class GraphDataset(Dataset[dict[str, torch.Tensor]]):
         return self.size
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
+        if not 0 <= index < self.size:
+            raise IndexError(index)
         if index in self._cache:
             return self._cache[index]
 
@@ -59,7 +61,7 @@ class GraphDataset(Dataset[dict[str, torch.Tensor]]):
             "uav_x": torch.as_tensor(graph.uav_x, dtype=torch.float32),
             "task_x": torch.as_tensor(graph.task_x, dtype=torch.float32),
             "edge_x": torch.as_tensor(graph.edge_x, dtype=torch.float32),
-            "cost_vec": torch.as_tensor(graph.costs.as_stack(), dtype=torch.float32),
+            "cost_vec": torch.as_tensor(graph.edge_x[..., 1:5], dtype=torch.float32),
             "success": torch.as_tensor(targets.success, dtype=torch.float32),
             "energy_norm": torch.as_tensor(targets.energy_norm, dtype=torch.float32),
             "duration_norm": torch.as_tensor(targets.duration_norm, dtype=torch.float32),

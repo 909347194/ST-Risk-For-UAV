@@ -24,7 +24,7 @@ export function createAssignTasksTool(
   return definePlannerTool({
     name: 'assign_tasks',
     label: '任务分配',
-    description: '将任务分配给可用无人机，返回分配方案。调用 allocation.assign 能力。',
+    description: '将任务分配给可用无人机，返回分配方案。成本感知匹配可指定 algorithm=mpnn_hungarian。调用 allocation.assign 能力。',
     parameters: Type.Object({
       uavIds: Type.Array(Type.String()),
       taskIds: Type.Array(Type.String()),

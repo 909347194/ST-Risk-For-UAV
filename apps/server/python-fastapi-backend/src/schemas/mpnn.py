@@ -46,6 +46,8 @@ class PairScore(BaseModel):
     score: float = Field(description="归一化适配度 [0,1]")
     utility: float = Field(description="净效益（可为负，扣完成本后的值）")
     success_prob: float = Field(ge=0, le=1, description="任务成功概率预测")
+    capability_ok: bool
+    sensor_margin: float
     feasible: bool = Field(description="是否通过硬约束")
     energy_wh: float
     duration_s: float

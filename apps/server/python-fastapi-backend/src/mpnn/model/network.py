@@ -77,12 +77,13 @@ class CostAwareMPNN(nn.Module):
         task_x: torch.Tensor,    # (m, D_T)
         edge_x: torch.Tensor,    # (n, m, D_E)
         cost_vec: torch.Tensor,  # (n, m, C)
+        feasible: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         h_u = self.uav_encoder(uav_x)
         h_t = self.task_encoder(task_x)
 
         for layer in self.layers:
-            h_u, h_t = layer(h_u, h_t, edge_x, cost_vec)
+            h_u, h_t = layer(h_u, h_t, edge_x, cost_vec, feasible)
 
         n, m = h_u.size(0), h_t.size(0)
         pair = torch.cat(
@@ -96,11 +97,11 @@ class CostAwareMPNN(nn.Module):
         )
         z = self.pair_trunk(pair)
 
-        # 能耗 / 耗时用 softplus 保证非负；风险与成功概率走 sigmoid
+        # 能耗 / 耗时用 ±50% 残差修正保证非负；风险与成功概率走 sigmoid
         return {
             "success_prob": torch.sigmoid(self.head_success(z)).squeeze(-1),
-            "energy_norm": torch.nn.functional.softplus(self.head_energy(z)).squeeze(-1),
-            "duration_norm": torch.nn.functional.softplus(self.head_duration(z)).squeeze(-1),
+            "energy_norm": cost_vec[..., 0] * (1 + 0.5 * self.head_energy(z).squeeze(-1).tanh()),
+            "duration_norm": cost_vec[..., 1] * (1 + 0.5 * self.head_duration(z).squeeze(-1).tanh()),
             "risk": torch.sigmoid(self.head_risk(z)).squeeze(-1),
             "embedding": z,
         }

@@ -5,6 +5,7 @@
 //   ④ 错误映射（→ code/retryable，供 WorkerResult.error 使用）  ⑤ 边界校验（防 schema 漂移）
 // 由 clients/python-backend 迁移而来（原弱类型 + 统一 10s 超时的两个问题在此修正）。
 
+import type { SensorRatings } from '@/contracts/capabilities';
 import { z } from 'zod';
 
 // ── 错误契约 ──
@@ -30,6 +31,8 @@ export interface PositionPayload {
 }
 /** Python `UAV`（domain/models.py）的 wire 形状。 */
 export interface UavPayload {
+  airframe_model?: string | null;
+  sensors?: SensorRatings;
   id: string;
   position: PositionPayload;
   speed: number;
@@ -39,6 +42,8 @@ export interface UavPayload {
 }
 /** Python `Task` 的 wire 形状。 */
 export interface TaskPayload {
+  allowed_models?: string[];
+  required_sensors?: SensorRatings;
   id: string;
   position: PositionPayload;
   priority?: string;
@@ -86,10 +91,14 @@ export interface AssessRiskResponse {
   risk: unknown;
 }
 export interface AdaptabilityRequest {
+  uav?: UavPayload;
+  task?: TaskPayload;
   uavId: string;
   taskId: string;
 }
 export interface AdaptabilityResponse {
+  feasible?: boolean;
+  result?: { capability_ok: boolean };
   adaptable: boolean;
   score?: number;
   reasons?: unknown[];

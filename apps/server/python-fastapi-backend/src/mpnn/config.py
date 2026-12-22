@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 # 适配度达到该阈值才判定"适合"（可行但性价比不足的一律不算 adaptable）
 ADAPTABLE_THRESHOLD = 0.5
@@ -55,9 +56,9 @@ class MPNNConfig:
     # ── 运行模式 ──
     # heuristic：不依赖 torch 的确定性基线引擎（用于 Node 联调 / 回归对照）
     # mpnn：加载 checkpoint 走神经网络
-    # auto：有 checkpoint 且 torch 可用则 mpnn，否则回落 heuristic
-    engine: str = "heuristic"
-    model_path: str | None = None
+    # auto：权重和对应依赖可用则 mpnn，否则回落 heuristic
+    engine: str = "mpnn"
+    model_path: str | None = str(Path(__file__).with_name("model_v3.npz"))
     device: str = "cpu"
     # 单次请求允许的图上界，超出直接 400（避免 O(n³) 打爆进程）
     max_uavs: int = 200
@@ -74,9 +75,9 @@ class MPNNConfig:
     refs: NormalizationRefs = field(default_factory=NormalizationRefs)
     weights: CostWeights = field(default_factory=CostWeights)
 
-    # ── 训练（骨架阶段只落配置，训练器见 training/trainer.py）──
-    hidden_dim: int = 64
-    num_layers: int = 3
+    # ── 训练（训练器见 training/trainer.py）──
+    hidden_dim: int = 32
+    num_layers: int = 2
     dropout: float = 0.1
     lambda_cost_gate: float = 1.0
 

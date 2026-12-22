@@ -1,0 +1,10 @@
+# PostgreSQL 16 + pgvector + PostGIS
+# 官方 pgvector/pgvector:pg16 镜像只有 vector 扩展，alembic 迁移/init.sql 需要 postgis，
+# 这里在 PGDG 源里补装 PostGIS 再打包成同一镜像。
+FROM pgvector/pgvector:pg16
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        postgresql-16-postgis-3 \
+        postgresql-16-postgis-3-scripts \
+    && rm -rf /var/lib/apt/lists/*

@@ -10,7 +10,8 @@
 
 from __future__ import annotations
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from typing import Literal
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 from src.domain.models import UAV, AdaptabilityResult, Task
 
@@ -20,7 +21,8 @@ class AdaptabilityRequest(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
-    uav_id: str = Field(
+    uav_id: str | None = Field(
+        default=None,
         validation_alias=AliasChoices("uav_id", "uavId"),
         description="无人机 ID",
     )
@@ -36,15 +38,22 @@ class AdaptabilityRequest(BaseModel):
         default=None, description="任务完整对象；缺省时按 ID 从任务登记表解析"
     )
     min_battery_reserve: float = Field(default=0.2, ge=0, le=1, description="最低电量保留比例")
-    engine: str | None = Field(
+    engine: Literal["rule", "mpnn"] | None = Field(
         default=None,
         description="评估引擎: mpnn（默认，成本感知适配性）| rule（原规则法，用于对照）",
     )
+
+    @model_validator(mode="after")
+    def _require_uav_source(self) -> "AdaptabilityRequest":
+        if self.uav is None and not self.uav_id:
+            raise ValueError("uav 与 uav_id 至少提供一个")
+        return self
 
 
 class BatchAdaptabilityRequest(BaseModel):
     """批量评估请求"""
 
+    engine: Literal["rule", "mpnn"] | None = None
     uavs: list[UAV] = Field(min_length=1)
     task: Task
     min_battery_reserve: float = Field(default=0.2, ge=0, le=1)
@@ -68,5 +77,6 @@ class AdaptabilityResponse(BaseModel):
 class BatchAdaptabilityResponse(BaseModel):
     """批量评估结果"""
 
+    engine: str
     results: list[AdaptabilityResult]
     best_uav_id: str | None = Field(description="最优无人机 ID")

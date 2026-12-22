@@ -11,7 +11,9 @@ from __future__ import annotations
 import hashlib
 from typing import Final
 
-FEATURE_SCHEMA_VERSION: Final[str] = "uav-task-bipartite-v1"
+from src.domain.capabilities import SCALES
+
+FEATURE_SCHEMA_VERSION: Final[str] = "uav-task-bipartite-v3"
 
 # 无人机节点特征，长度 = UAV_FEATURE_DIM
 UAV_FEATURES: Final[tuple[str, ...]] = (
@@ -27,6 +29,7 @@ UAV_FEATURES: Final[tuple[str, ...]] = (
     "reliability",             # 历史可靠性（扩展属性）
     "position_x_norm",         # 绝对位置 x / refs.position_scale
     "position_y_norm",         # 绝对位置 y / refs.position_scale
+    *SCALES,
 )
 
 # 任务节点特征
@@ -40,6 +43,7 @@ TASK_FEATURES: Final[tuple[str, ...]] = (
     "position_x_norm",
     "position_y_norm",
     "position_z_norm",
+    *("required_" + key for key in SCALES),
 )
 
 # 边特征（成本感知设计的重点）
@@ -50,7 +54,10 @@ EDGE_FEATURES: Final[tuple[str, ...]] = (
     "risk",                    # 执行风险 ∈ [0,1]
     "capability_gap",          # 能力差距 ∈ [0,1]，0 = 完全匹配
     "energy_reserve_ratio",    # 能耗 / 可用电量，>1 即不可行
+    "payload_ratio",
     "time_slack_norm",         # (时限 − 耗时)/时限，无时限记 1
+    "sensor_margin",
+    "model_allowed",
 )
 
 # 成本向量顺序（门控与损失共用，必须与 EdgeCosts.as_stack 一致）

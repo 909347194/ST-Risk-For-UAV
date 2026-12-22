@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -89,6 +90,17 @@ class MPNNPipeline:
     ) -> tuple[GraphSample, AdaptationPrediction]:
         graph = self.builder.build(uavs, tasks, risk_override=risk_override)
         prediction = self.engine.predict(graph)
+        # The network may tighten resource limits, never relax physical limits.
+        conservative = replace(
+            graph.costs,
+            energy_wh=np.maximum(graph.costs.energy_wh, prediction.energy_wh),
+            duration_s=np.maximum(graph.costs.duration_s, prediction.duration_s),
+        )
+        allowed, reasons = self.builder.masker.evaluate(uavs, tasks, conservative)
+        graph.feasible &= allowed
+        graph.infeasible_reasons = {**graph.infeasible_reasons, **reasons}
+        graph.meta["feasible_pairs"] = int(graph.feasible.sum())
+        prediction.adaptability[~graph.feasible] = 0
         return graph, prediction
 
     def plan(
@@ -119,7 +131,7 @@ class MPNNPipeline:
                     uav_id=graph.uav_ids[i],
                     task_id=graph.task_ids[j],
                     utility=float(prediction.utility[i, j]),
-                    cost=self._pair_cost(graph, i, j),
+                    cost=self._pair_cost(graph, prediction, i, j),
                 )
             )
 
@@ -152,7 +164,7 @@ class MPNNPipeline:
     def _derive_config(
         self, config: MPNNConfig | None, options: PipelineOptions
     ) -> MPNNConfig:
-        cfg = config or MPNNConfig.from_env()
+        cfg = deepcopy(config) or MPNNConfig.from_env()
         if options.engine:
             cfg.engine = options.engine
         if options.weights:
@@ -170,16 +182,16 @@ class MPNNPipeline:
 
             raise MPNNRequestError(f"未知求解器: {self.options.solver}") from exc
 
-    def _pair_cost(self, graph: GraphSample, i: int, j: int) -> float:
+    def _pair_cost(self, graph: GraphSample, prediction: AdaptationPrediction, i: int, j: int) -> float:
         """estimated_cost 对外语义 = 综合代价（非负），与 utility 分开汇报。"""
         refs = self.config.refs
         w = self.config.weights
-        c = graph.costs
+        c = prediction
         value = (
             w.energy * float(c.energy_wh[i, j]) / refs.energy_wh
             + w.time * float(c.duration_s[i, j]) / refs.duration_s
             + w.risk * float(c.risk[i, j])
-            + w.capability_gap * float(c.capability_gap[i, j])
+            + w.capability_gap * float(graph.costs.capability_gap[i, j])
         )
         return round(max(0.0, value), 6)
 

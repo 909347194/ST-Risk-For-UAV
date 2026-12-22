@@ -2,6 +2,7 @@
 
 from pydantic import BaseModel, Field
 
+from src.domain.capabilities import Equipment, ModelName, Sensors
 from src.domain.enums import UAVStatus, TaskPriority, RiskLevel
 
 
@@ -14,9 +15,22 @@ class Position(BaseModel):
     z: float = 0.0
 
 
+# ── 基站 ──────────────────────────────────────────────
+
+class BaseStation(BaseModel):
+    """基站 — 无人机统一派出点
+
+    单基站场景下所有机共用同一个 position；返航代价以它为终点。
+    坐标口径：与 UAV.position 相同的局部米制平面坐标。
+    """
+    id: str
+    name: str
+    position: Position
+
+
 # ── 无人机 ────────────────────────────────────────────
 
-class UAV(BaseModel):
+class UAV(Equipment):
     """无人机"""
     id: str
     position: Position
@@ -24,6 +38,10 @@ class UAV(BaseModel):
     max_payload: float = Field(ge=0, description="最大载荷 (kg)")
     battery: float = Field(gt=0, description="电池容量 (Wh)")
     status: UAVStatus = UAVStatus.IDLE
+    #: 所属基站；None = 使用机队默认基站（单基站场景下等价）
+    base_id: str | None = None
+    #: 历史执行架次（调用方统计后传入）；用于同档位机之间的轮转，缺省 0
+    sortie_count: int = Field(default=0, ge=0, description="历史架次")
 
 
 class UAVHealthSnapshot(BaseModel):
@@ -44,6 +62,8 @@ class Task(BaseModel):
     """任务"""
     id: str
     position: Position
+    allowed_models: list[ModelName] = Field(default_factory=list)
+    required_sensors: Sensors = Field(default_factory=Sensors)
     priority: TaskPriority = TaskPriority.MEDIUM
     payload_weight: float = Field(ge=0, description="所需载荷 (kg)")
     time_limit: float | None = Field(default=None, gt=0, description="时间限制 (s)")
@@ -54,6 +74,26 @@ class TaskAllocation(BaseModel):
     uav_id: str
     task_id: str
     estimated_cost: float = Field(ge=0, description="预估代价")
+    #: 同一趟出航的路线标识（同机同批任务共享）；空串表示按 uav_id 归组
+    route_id: str = Field(default="", description="架次/路线标识")
+    #: 该任务在本趟路线中的访问顺序（0 起）
+    route_seq: int = Field(default=0, ge=0, description="路线内顺序")
+
+
+class SortiePlan(BaseModel):
+    """一个架次 — 一次出航串飞若干任务后返回基地（单基站 + 必返航）
+
+    与 TaskAllocation 的分工：allocations 是「谁飞哪个点」的平铺事实，
+    SortiePlan 是「这趟怎么飞」——含顺序、去程/返程距离、总时长与能耗。
+    """
+    uav_id: str
+    task_ids: list[str] = Field(default_factory=list, description="访问顺序")
+    go_distance: float = Field(ge=0, description="基地 → 各任务（含任务间）")
+    return_distance: float = Field(ge=0, description="最后一个任务 → 基地")
+    total_distance: float = Field(ge=0)
+    total_duration: float = Field(ge=0, description="秒，按该机速度")
+    total_energy: float = Field(ge=0, description="Wh")
+    feasible: bool = True
 
 
 # ── 路径 ──────────────────────────────────────────────
@@ -72,11 +112,31 @@ class PathPlan(BaseModel):
     total_distance: float = Field(ge=0, description="总距离 (m)")
     estimated_time: float = Field(ge=0, description="预计耗时 (s)")
 
+    # ── 规划器回执（pp1 口径，文档要求显式区分"不可行 / 降级 / 正常"）──
+    degraded: bool = Field(
+        default=False,
+        description="True = 只有几何折线、没有时间剖面；estimated_time 不可信",
+    )
+    failure_code: str | None = Field(
+        default=None, description="库失败码；成功为 none，降级/不可行时用于排障",
+    )
+    metrics: dict | None = Field(
+        default=None, description="规划器指标（length_m / duration_s / min_clearance_m 等）",
+    )
+
 
 class Obstacle(BaseModel):
     """障碍物（圆形）"""
     center: Position
     radius: float = Field(gt=0, description="半径 (m)")
+
+
+class ChargingStation(BaseModel):
+    """充电站"""
+    id: str
+    position: Position
+    power: float = Field(gt=0, description="充电功率 (W)")
+    slots: int = Field(default=1, ge=1, description="同时可服务无人机数")
 
 
 # ── 评估 ──────────────────────────────────────────────
@@ -98,6 +158,9 @@ class AdaptabilityResult(BaseModel):
     uav_id: str
     task_id: str
     capable: bool
+    capability_ok: bool = True
+    success_prob: float | None = None
+    utility: float | None = None
     payload_ok: bool
     battery_ok: bool
     range_ok: bool

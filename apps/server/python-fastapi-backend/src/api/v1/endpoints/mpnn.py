@@ -1,4 +1,4 @@
-"""⑦ MPNN 适配性评估 —— 显式的矩阵级接口。
+"""② MPNN 适配性评估 —— 显式的矩阵级接口。
 
 与 ``/adaptability/evaluate`` 的分工：
 - 单对问答（Node 现有调用）走 ``/adaptability/evaluate``；
@@ -13,6 +13,7 @@ from dataclasses import replace
 
 from fastapi import APIRouter, HTTPException
 
+from src.domain.capabilities import mismatches
 from src.mpnn import MPNNError, MPNNPipeline, PipelineOptions
 from src.mpnn.config import CostWeights, MPNNConfig
 from src.mpnn.features.schema import describe as describe_schema
@@ -80,9 +81,11 @@ async def score_matrix(req: ScoreMatrixRequest) -> ScoreMatrixResponse:
                         utility=round(float(prediction.utility[i, j]), 6),
                         success_prob=round(float(prediction.success_prob[i, j]), 6),
                         feasible=feasible,
-                        energy_wh=round(float(graph.costs.energy_wh[i, j]), 3),
-                        duration_s=round(float(graph.costs.duration_s[i, j]), 3),
-                        risk=round(float(graph.costs.risk[i, j]), 6),
+                        capability_ok=not mismatches(req.uavs[i], req.tasks[j]),
+                        sensor_margin=round(float(graph.edge_x[i, j, 8]), 6),
+                        energy_wh=round(float(prediction.energy_wh[i, j]), 3),
+                        duration_s=round(float(prediction.duration_s[i, j]), 3),
+                        risk=round(float(prediction.risk[i, j]), 6),
                         capability_gap=round(float(graph.costs.capability_gap[i, j]), 6),
                         reasons=list(graph.infeasible_reasons.get((i, j), ())),
                     )

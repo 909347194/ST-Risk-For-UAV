@@ -1,12 +1,16 @@
 """新增业务模块测试"""
 
-from src.domain.models import UAV, Task, Position, Obstacle
-from src.domain.enums import UAVStatus, RiskLevel
-from src.services.uav_resource import register_uav, get_uav, list_uavs, update_uav_status
-from src.services.task_adaptability import evaluate, evaluate_all
+from src.domain.enums import RiskLevel, UAVStatus
+from src.domain.models import UAV, Obstacle, Position, Task, UAVHealthSnapshot
+from src.services.flight_monitoring import get_track, record_snapshot
 from src.services.risk_assessment import assess
-from src.services.flight_monitoring import record_snapshot, get_track
-from src.domain.models import UAVHealthSnapshot
+from src.services.task_adaptability import evaluate
+from src.services.uav_resource import (
+    get_uav,
+    list_uavs,
+    register_uav,
+    update_uav_status,
+)
 
 
 def _make_uav(uid: str = "uav-1") -> UAV:
@@ -19,18 +23,18 @@ def _make_task(tid: str = "task-1") -> Task:
 
 # ── ① 资源管理 ──
 
-def test_register_and_get():
+async def test_register_and_get():
     uav = _make_uav()
-    register_uav(uav)
-    result = get_uav("uav-1")
+    await register_uav(uav)
+    result = await get_uav("uav-1")
     assert result.id == "uav-1"
 
 
-def test_list_by_status():
-    register_uav(_make_uav("a"))
-    register_uav(_make_uav("b"))
-    update_uav_status("b", UAVStatus.IN_FLIGHT)
-    idle = list_uavs(UAVStatus.IDLE)
+async def test_list_by_status():
+    await register_uav(_make_uav("a"))
+    await register_uav(_make_uav("b"))
+    await update_uav_status("b", UAVStatus.IN_FLIGHT)
+    idle = await list_uavs(UAVStatus.IDLE)
     assert all(u.status == UAVStatus.IDLE for u in idle)
 
 
@@ -71,13 +75,48 @@ def test_risk_with_obstacle():
 
 # ── ⑥ 飞行监控 ──
 
-def test_snapshot_record():
+async def test_snapshot_record():
     snap = UAVHealthSnapshot(
         uav_id="uav-1", position=Position(x=10, y=20, z=50),
         battery_remaining=80.0, speed=5.0, heading=90.0, timestamp=1.0,
     )
-    result = record_snapshot(snap)
+    result = await record_snapshot(snap)
     assert result.uav_id == "uav-1"
 
-    track = get_track("uav-1")
+    track = await get_track("uav-1")
     assert len(track) >= 1
+
+
+async def test_record_snapshot_persists_anomaly_fields(monkeypatch):
+    """回归：异常判定必须发生在 append_snapshot 之前。
+
+    db 仓储的映射器在插入时复制对象字段，若先落库再判定，
+    落库行将永远是 is_anomaly=False / 空 reasons（memory 仓储存引用，
+    恰好掩盖此 bug——测试用深拷贝的记录仓储暴露它）。
+    """
+    saved: list[UAVHealthSnapshot] = []
+
+    class RecordingRepo:
+        def __init__(self) -> None:
+            self.alerts: list[tuple[str, str]] = []
+
+        async def append_snapshot(self, snap: UAVHealthSnapshot) -> None:
+            saved.append(snap.model_copy(deep=True))
+
+        async def append_alert(self, uav_id: str, alert: str) -> None:
+            self.alerts.append((uav_id, alert))
+
+    repo = RecordingRepo()
+    monkeypatch.setattr(
+        "src.repositories.factory.get_flight_log_repository", lambda: repo
+    )
+
+    snap = UAVHealthSnapshot(
+        uav_id="uav-1", position=Position(x=10, y=20, z=50),
+        battery_remaining=8.0, speed=5.0, heading=90.0, timestamp=1.0,
+    )
+    await record_snapshot(snap)
+
+    assert saved[0].is_anomaly is True
+    assert saved[0].anomaly_reasons == ["电量过低: 8.0Wh"]
+    assert repo.alerts == [("uav-1", "电量过低: 8.0Wh")]

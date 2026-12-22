@@ -17,6 +17,7 @@ from typing import Protocol
 
 import numpy as np
 
+from src.domain.capabilities import sensor_margin
 from src.domain.models import UAV, Task
 from src.mpnn.config import MPNNConfig
 from src.mpnn.features.encoder import FeatureEncoder, _as_float
@@ -130,7 +131,10 @@ class PhysicalCostModel:
                 np.clip((duration - limit) / np.maximum(limit, 1e-6), 0.0, 1.0),
                 0.0,
             )
-        return np.clip(0.6 * gap_payload + 0.4 * gap_time, 0.0, 1.0)
+        sensor_gap = np.asarray([
+            [max(0.0, -sensor_margin(u, t)) for t in tasks] for u in uavs
+        ])
+        return np.maximum(sensor_gap, np.clip(0.6 * gap_payload + 0.4 * gap_time, 0.0, 1.0))
 
     def _risk_from_resources(self, uavs: Sequence[UAV], energy: np.ndarray) -> np.ndarray:
         battery = np.asarray([_as_float(u.battery, 1.0) for u in uavs], dtype=np.float64)

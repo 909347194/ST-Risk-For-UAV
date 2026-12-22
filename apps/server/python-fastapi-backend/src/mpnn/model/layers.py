@@ -56,6 +56,7 @@ class CostAwareMessagePassing(nn.Module):
         h_t: torch.Tensor,       # (m, H)
         edge_x: torch.Tensor,    # (n, m, E)
         cost_vec: torch.Tensor,  # (n, m, C) 归一化成本向量 c̃
+        feasible: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         n, m = h_u.size(0), h_t.size(0)
         hu = h_u.unsqueeze(1).expand(n, m, -1)
@@ -70,8 +71,12 @@ class CostAwareMessagePassing(nn.Module):
             )
             messages = messages * gate
 
-        agg_u = messages.sum(dim=1) / max(m, 1)
-        agg_t = messages.sum(dim=0) / max(n, 1)
+        if feasible is None:
+            feasible = torch.ones_like(edge_x[..., 0], dtype=torch.bool)
+        mask = feasible.unsqueeze(-1)
+        messages = messages.masked_fill(~mask, 0)
+        agg_u = messages.sum(dim=1) / mask.sum(dim=1).clamp_min(1)
+        agg_t = messages.sum(dim=0) / mask.sum(dim=0).clamp_min(1)
 
         h_u = self.u_norm(h_u + self.dropout(agg_u))
         h_t = self.t_norm(h_t + self.dropout(agg_t))

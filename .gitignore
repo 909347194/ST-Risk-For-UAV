@@ -17,6 +17,9 @@ __pycache__/
 build/
 sdist/
 wheels/
+# 例外：算法库离线 wheel 必须入库（Docker 构建 / 服务器受限网络需要，GitHub release 拉不到）
+!apps/server/python-fastapi-backend/wheels/
+!apps/server/python-fastapi-backend/wheels/*.whl
 .venv/
 
 # === uv ===
@@ -48,5 +51,19 @@ yarn-error.log*
 .DS_Store
 Thumbs.db
 
-# === WorkBuddy project/local memory (not source) ===
+# ===postman===
+.postman/
+postman/*
+
+# === workbuddy（本地记忆 / 对话工程空间，不入库） ===
 .workbuddy/
+spaces/
+
+# === 根 data/ 基础数据包（建筑/道路/DEM/人口底图，走 Git LFS 或数据盘） ===
+# 只保留 README.md 说明；注意前导 / 只锚定仓库根，别误伤后端 data/（world/mission）
+/data/*
+!/data/README.md
+
+# === 本地校验产物 / 部署打包产物（不入库） ===
+_verify/
+/deploy-out/

@@ -1,7 +1,7 @@
-"""训练循环骨架（依赖 torch）。
+"""训练循环（依赖 torch）。
 
 已具备：优化器、梯度裁剪、验证、最优权重保存、checkpoint 元信息（含 schema 指纹）。
-未做（明确留给研究阶段）：图批处理、学习率调度、早停、跨场景泛化评估、消融批量跑。
+未做（明确留给研究阶段）：图批处理、学习率调度、早停、消融批量跑。
 
 用法::
 
@@ -94,7 +94,7 @@ class Trainer:
                 if self.cfg.grad_clip > 0:
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.grad_clip)
                 self.optimizer.step()
-                train_loss += float(loss)
+                train_loss += float(loss.detach())
                 n += 1
 
             val_loss = self.evaluate(val_loader)
@@ -102,6 +102,7 @@ class Trainer:
                 {"epoch": epoch, "train_loss": train_loss / max(n, 1), "val_loss": val_loss}
             )
 
+            print(epoch, self.cfg.history[-1], flush=True)
             if val_loss < best_val:
                 best_val = val_loss
                 best_state = {k: v.detach().clone() for k, v in self.model.state_dict().items()}
@@ -112,6 +113,7 @@ class Trainer:
 
     def _step(self, sample: dict[str, torch.Tensor]) -> torch.Tensor:
         outputs = self.model(
+            feasible=sample["mask"].squeeze(0).to(self.device),
             uav_x=sample["uav_x"].squeeze(0).to(self.device),
             task_x=sample["task_x"].squeeze(0).to(self.device),
             edge_x=sample["edge_x"].squeeze(0).to(self.device),
@@ -146,6 +148,8 @@ class Trainer:
                 "state_dict": self.model.state_dict(),
                 "model_kwargs": self.model.model_kwargs,
                 "meta": {
+                    "history": self.cfg.history,
+                    "seed": 42,
                     "feature_schema": FEATURE_SCHEMA_VERSION,
                     "feature_schema_hash": feature_schema_hash(),
                     "train_config": {
@@ -153,6 +157,8 @@ class Trainer:
                         "lr": self.cfg.lr,
                         "train_size": self.cfg.train_size,
                         "profile": self.cfg.profile,
+                        "val_size": self.cfg.val_size,
+                        "val_profile": self.cfg.val_profile,
                     },
                 },
             },
@@ -162,7 +168,7 @@ class Trainer:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="训练成本感知 MPNN（骨架）")
+    parser = argparse.ArgumentParser(description="训练成本感知 MPNN")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--train-size", type=int, default=512)
     parser.add_argument("--val-size", type=int, default=64)
@@ -174,6 +180,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    torch.manual_seed(42)
+    torch.set_num_threads(1)
     args = _build_parser().parse_args(argv)
     mpnn_config = MPNNConfig.from_env()
     model = CostAwareMPNN(

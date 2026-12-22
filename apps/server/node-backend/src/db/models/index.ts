@@ -1,6 +1,7 @@
 // ORM 模型 — 统一导出
 
 export { uavs } from './uav';
+export { bases } from './bases';
 export { tasks } from './task';
 export { flightLogs } from './flight-log';
 export { plans, type PlanRow, type NewPlan } from './plan';

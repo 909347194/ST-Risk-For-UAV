@@ -1,0 +1,118 @@
+{
+  "default": {
+    "start": 20000,
+    "scenes": 128,
+    "pairs": 3961,
+    "feasible": 1721,
+    "oracle": 54.76496238261461,
+    "deployed": {
+      "assigned": 455,
+      "utility": 75.15744404494762,
+      "expected_successes": 414.80125293135643,
+      "violations": 0
+    },
+    "heuristic": {
+      "assigned": 473,
+      "violations": 0,
+      "utility": 51.99032847583294,
+      "expected_successes": 414.5277606341988,
+      "success_mae": 0.10122085999500467,
+      "regret": 2.7746339067816734
+    },
+    "mpnn": {
+      "assigned": 473,
+      "violations": 0,
+      "utility": 54.6446904912591,
+      "expected_successes": 416.67944236285985,
+      "success_mae": 0.027576242200705564,
+      "regret": 0.12027189135551453
+    }
+  },
+  "dense": {
+    "start": 21000,
+    "scenes": 128,
+    "pairs": 14460,
+    "feasible": 5801,
+    "oracle": 372.8704323321581,
+    "deployed": {
+      "assigned": 730,
+      "utility": 373.7379978373647,
+      "expected_successes": 696.4309124052525,
+      "violations": 0
+    },
+    "heuristic": {
+      "assigned": 731,
+      "violations": 0,
+      "utility": 370.49846290796995,
+      "expected_successes": 694.7634436190128,
+      "success_mae": 0.06118310306467202,
+      "regret": 2.371969424188137
+    },
+    "mpnn": {
+      "assigned": 731,
+      "violations": 0,
+      "utility": 372.67853973433375,
+      "expected_successes": 696.4386414587498,
+      "success_mae": 0.012021545954581643,
+      "regret": 0.1918925978243351
+    }
+  },
+  "scarce_battery": {
+    "start": 22000,
+    "scenes": 128,
+    "pairs": 5322,
+    "feasible": 801,
+    "oracle": 125.71299533173442,
+    "deployed": {
+      "assigned": 339,
+      "utility": 138.6624756269157,
+      "expected_successes": 303.04014852643013,
+      "violations": 0
+    },
+    "heuristic": {
+      "assigned": 368,
+      "violations": 0,
+      "utility": 123.36911243572831,
+      "expected_successes": 304.8874554410577,
+      "success_mae": 0.12364321314589063,
+      "regret": 2.3438828960061073
+    },
+    "mpnn": {
+      "assigned": 368,
+      "violations": 0,
+      "utility": 125.3696417696774,
+      "expected_successes": 307.9966560974717,
+      "success_mae": 0.03984798167305493,
+      "regret": 0.3433535620570183
+    }
+  },
+  "large": {
+    "start": 23000,
+    "scenes": 128,
+    "pairs": 66473,
+    "feasible": 3734,
+    "oracle": -159.55996877886355,
+    "deployed": {
+      "assigned": 1367,
+      "utility": -13.824986008927226,
+      "expected_successes": 1208.6460229158401,
+      "violations": 0
+    },
+    "heuristic": {
+      "assigned": 1489,
+      "violations": 0,
+      "utility": -167.2825756613165,
+      "expected_successes": 1221.0224300641567,
+      "success_mae": 0.11352526169443872,
+      "regret": 7.722606882452965
+    },
+    "mpnn": {
+      "assigned": 1489,
+      "violations": 0,
+      "utility": -159.9835705962032,
+      "expected_successes": 1230.067259306088,
+      "success_mae": 0.03483927644984762,
+      "regret": 0.42360181733965874
+    }
+  }
+}

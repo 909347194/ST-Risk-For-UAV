@@ -21,13 +21,9 @@ export interface AllocationInput {
   algorithm?: string;
 }
 
-/**
- * 载荷补全依赖：按 ID 加载完整 UAV/Task 对象（Python 端要完整对象，不是 ID 列表）。
- * Phase 2 接 Drizzle/domain 服务实现；未注入时 Worker 返回明确的配置错误，不发无效请求。
- */
 export interface AllocationPayloadLoader {
-  loadUavs(ids: string[], signal?: AbortSignal): Promise<UavPayload[]>;
-  loadTasks(ids: string[], signal?: AbortSignal): Promise<TaskPayload[]>;
+  load(uavIds: string[], taskIds: string[], signal?: AbortSignal):
+    Promise<{ uavs: UavPayload[]; tasks: TaskPayload[] }>;
 }
 
 export class AllocationWorkerRuntime implements WorkerRuntime {
@@ -62,10 +58,7 @@ export class AllocationWorkerRuntime implements WorkerRuntime {
     }
 
     try {
-      const [uavs, tasks] = await Promise.all([
-        this.loader.loadUavs(input.uavIds ?? [], signal),
-        this.loader.loadTasks(input.taskIds ?? [], signal),
-      ]);
+      const { uavs, tasks } = await this.loader.load(input.uavIds ?? [], input.taskIds ?? [], signal);
       const algorithm = selectAllocationAlgorithm({
         taskCount: tasks.length,
         uavCount: uavs.length,

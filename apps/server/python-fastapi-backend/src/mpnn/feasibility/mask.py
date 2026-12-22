@@ -10,6 +10,7 @@ from collections.abc import Sequence
 
 import numpy as np
 
+from src.domain.capabilities import mismatches
 from src.domain.enums import UAVStatus
 from src.domain.models import UAV, Task
 from src.mpnn.config import MPNNConfig
@@ -62,7 +63,7 @@ class FeasibilityMasker:
 
             usable_energy = _as_float(uav.battery) * (1.0 - reserve)
             for j, task in enumerate(tasks):
-                codes: list[str] = []
+                codes = mismatches(uav, task)
 
                 if _as_float(uav.max_payload) + 1e-9 < _as_float(task.payload_weight):
                     codes.append(REASON_PAYLOAD_EXCEEDED)

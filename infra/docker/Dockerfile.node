@@ -2,24 +2,31 @@ FROM node:22-slim AS builder
 
 WORKDIR /app
 
-RUN corepack enable && corepack prepare pnpm@latest --activate
+ARG NPM_REGISTRY=https://registry.npmmirror.com
+ENV COREPACK_NPM_REGISTRY=${NPM_REGISTRY}
+
+RUN corepack enable && corepack prepare pnpm@10.33.0 --activate
 
 COPY pnpm-workspace.yaml package.json pnpm-lock.yaml* ./
 COPY packages/shared-ts ./packages/shared-ts
 COPY apps/server/node-backend ./apps/server/node-backend
 
-RUN pnpm install --frozen-lockfile || pnpm install
+RUN pnpm config set registry ${NPM_REGISTRY} && (pnpm install --frozen-lockfile || pnpm install)
 RUN pnpm --filter @st-risk/node-backend build
 
 FROM node:22-slim
 
 WORKDIR /app
 
+# pnpm workspace 的依赖软链在 apps/server/node-backend/node_modules 下（指向 /app/node_modules/.pnpm），
+# 运行态必须保持同样的目录层级，否则 require('@nestjs/core') 会 MODULE_NOT_FOUND
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/packages/shared-ts ./packages/shared-ts
-COPY --from=builder /app/apps/server/node-backend/dist ./dist
-COPY --from=builder /app/apps/server/node-backend/package.json ./
+COPY --from=builder /app/apps/server/node-backend/node_modules ./apps/server/node-backend/node_modules
+COPY --from=builder /app/apps/server/node-backend/dist ./apps/server/node-backend/dist
+COPY --from=builder /app/apps/server/node-backend/package.json ./apps/server/node-backend/
 
+WORKDIR /app/apps/server/node-backend
 EXPOSE 3000
 
 CMD ["node", "dist/main.js"]

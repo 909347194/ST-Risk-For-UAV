@@ -1,0 +1,14 @@
+# 构建上下文瘦身（本地 .venv 742MB / node_modules 等不进 Docker daemon）
+.git
+.env
+**/.env
+.workbuddy
+_verify
+spaces
+deploy-out
+**/.venv
+**/node_modules
+**/dist
+**/__pycache__
+**/*.log
+apps/server/python-fastapi-backend/data/results

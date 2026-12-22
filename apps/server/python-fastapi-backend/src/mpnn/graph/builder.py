@@ -59,11 +59,17 @@ class BipartiteGraphBuilder:
         costs = self.cost_model.estimate(uavs, tasks, risk_override=risk_override)
         feasible, reasons = self.masker.evaluate(uavs, tasks, costs)
 
+        # Distances already encode relative geometry. Remove dependence
+        # on the arbitrary origin of local metric coordinates.
+        ux = self.encoder.encode_uavs(uavs)
+        tx = self.encoder.encode_tasks(tasks)
+        ux[:, 10:12] = 0
+        tx[:, 6:9] = 0
         return GraphSample(
             uav_ids=[u.id for u in uavs],
             task_ids=[t.id for t in tasks],
-            uav_x=self.encoder.encode_uavs(uavs),
-            task_x=self.encoder.encode_tasks(tasks),
+            uav_x=ux,
+            task_x=tx,
             edge_x=self.encoder.encode_edges(uavs, tasks, costs),
             feasible=feasible,
             costs=costs,

@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 
+from src.domain.capabilities import sensor_margin
 from src.domain.enums import TaskPriority, UAVStatus
 from src.domain.models import UAV, Task
 from src.mpnn.config import MPNNConfig
@@ -115,6 +116,7 @@ class FeatureEncoder:
                 _clip01(attrs.reliability),
                 _as_float(uav.position.x) / refs.position_scale,
                 _as_float(uav.position.y) / refs.position_scale,
+                *uav.sensors.vector(),
             ],
             dtype=np.float32,
         )
@@ -145,6 +147,7 @@ class FeatureEncoder:
                 _as_float(task.position.x) / refs.position_scale,
                 _as_float(task.position.y) / refs.position_scale,
                 _as_float(task.position.z) / refs.position_scale,
+                *task.required_sensors.vector(),
             ],
             dtype=np.float32,
         )
@@ -179,8 +182,15 @@ class FeatureEncoder:
         ).reshape(1, m)
         with np.errstate(divide="ignore", invalid="ignore"):
             slack = np.where(limit > 0, (limit - costs.duration_s) / limit, 1.0)
-        out[:, :, 6] = np.clip(slack, -1.0, 1.0)
+        capacity = np.asarray([u.max_payload for u in uavs])[:, None]
+        demand = np.asarray([t.payload_weight for t in tasks])[None, :]
+        out[:, :, 6] = np.clip(demand / np.maximum(capacity, 1e-6), 0, 2)
+        out[:, :, 7] = np.clip(slack, -1.0, 1.0)
 
+        for i, uav in enumerate(uavs):
+            for j, task in enumerate(tasks):
+                out[i, j, 8] = sensor_margin(uav, task)
+                out[i, j, 9] = float(not task.allowed_models or uav.airframe_model in task.allowed_models)
         if not np.all(np.isfinite(out)):
             raise MPNNRequestError("特征包含 NaN/Inf，请检查输入坐标、速度与载荷是否合法")
         return out

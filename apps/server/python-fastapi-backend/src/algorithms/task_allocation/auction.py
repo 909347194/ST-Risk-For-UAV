@@ -1,5 +1,6 @@
 """拍卖算法 — 分布式竞价任务分配"""
 
+from src.domain.capabilities import mismatches
 from src.domain.models import UAV, Task, TaskAllocation
 from src.utils.utils import distance
 
@@ -29,16 +30,19 @@ def auction_allocate(
         new_unassigned = []
         for task_id in unassigned_tasks:
             task = task_map[task_id]
-            best_bid = -1.0
+            best_bid = float("-inf")
             best_uav_id: str | None = None
 
             for uav in uavs:
-                if uav.id in assignment.values():
+                if uav.id in assignment.values() or mismatches(uav, task):
                     continue
 
                 d = distance(uav.position, task.position)
                 w = PRIORITY_WEIGHT.get(task.priority, 1.0)
-                valuation = d * w
+                # 估值必须随距离递减：越近越有竞争力。
+                # 之前写成 d * w，等于“越远越值钱”，拍卖总是挑最远的机。
+                # 高优先级任务按 w 折价，等价于在竞价里更强势。
+                valuation = -d / w
                 bid = valuation - prices[task_id]
 
                 if bid > best_bid:

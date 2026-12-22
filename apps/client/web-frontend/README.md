@@ -62,17 +62,7 @@ graph LR
 ```mermaid
 graph TB
     subgraph modules["modules/ — 业务模块"]
-        M1[home]
-        M2[uav]
-        M3[agent]
-        M4[monitoring]
-        M5[planning]
-    end
-
-    subgraph shared["shared/ — 跨模块共享"]
-        S1[components]
-        S2[composables]
-        S3[stores]
+        W[workspace<br/>工作台：对话 + 地图 + 面板]
     end
 
     subgraph api["api/ — 按后端分离"]
@@ -81,14 +71,14 @@ graph TB
     end
 
     modules -->|可引用| api
-    modules -->|可引用| shared
-    shared -.->|禁止引用| modules
-    shared -.->|禁止引用| api
 
     style modules fill:#e3f2fd
-    style shared fill:#fff3e0
     style api fill:#e8f5e9
 ```
+
+> 目前只有 `workspace` 一个模块。原先的 home / uav / agent / monitoring / planning
+> 五个页面都是 TODO 占位且从未接进路由，`shared/` 层也没有任何模块引用，已一并删除。
+> 新增模块时再按下面的规则建目录。
 
 ### 目录结构
 
@@ -98,30 +88,13 @@ src/
 ├── App.vue                    # 根组件
 │
 ├── modules/                   # 业务模块（内聚）
-│   ├── home/                  #   首页
-│   │   ├── pages/HomePage.vue
-│   │   └── index.ts
-│   ├── uav/                   #   ① 无人机资源管理
-│   │   ├── pages/UavListPage.vue
-│   │   └── index.ts
-│   ├── agent/                 #   Agent 任务编排
-│   │   ├── pages/AgentPage.vue
-│   │   └── index.ts
-│   ├── monitoring/            #   飞行监控
-│   │   ├── pages/MonitoringPage.vue
-│   │   └── index.ts
-│   └── planning/              #   航线规划
-│       ├── pages/PlanningPage.vue
-│       └── index.ts
-│
-├── shared/                    # 跨模块共享
-│   ├── components/
-│   │   └── MainLayout.vue
-│   ├── composables/index.ts
-│   ├── stores/
-│   │   ├── uav.ts
-│   │   └── index.ts
-│   └── index.ts
+│   └── workspace/             #   工作台（唯一真实页面）
+│       ├── pages/WorkspacePage.vue
+│       ├── components/        #   AppSidebar / AppTopBar / MapView / RightPanel /
+│       │                      #   ToolDrawer / FleetDialog / TaskPointDialog / ToastHost
+│       ├── composables/       #   useViewport（断点）
+│       ├── stores/            #   session / fleet / mission / ui
+│       └── lib/               #   geo / format / space
 │
 ├── api/                       # API 客户端（按后端分离）
 │   ├── http.ts                #   Axios 实例工厂
@@ -129,19 +102,34 @@ src/
 │   ├── node/index.ts          #   → Node NestJS
 │   └── index.ts               #   统一导出
 │
+├── styles/main.css            # 设计 token + 公共控件样式（唯一 token 来源）
+│
 └── router/
     └── index.ts
 ```
 
 ### 路由表
 
-| 路径 | 页面组件 | 布局 |
-|------|----------|------|
-| `/` | `HomePage` | MainLayout |
-| `/uavs` | `UavListPage` | — |
-| `/agent` | `AgentPage` | — |
-| `/monitoring` | `MonitoringPage` | — |
-| `/planning` | `PlanningPage` | — |
+| 路径 | 页面组件 |
+|------|----------|
+| `/` | `WorkspacePage` |
+| `/:pathMatch(.*)*` | 重定向到 `/` |
+
+### 设计系统
+
+所有颜色 / 字号 / 圆角 / 阴影 / 间距都在 `src/styles/main.css` 的 `:root` 里定义，
+组件通过 CSS 变量引用，**不要再在组件里写死色值或 9px、10px 这类字号**（最小 `--fs-xs` = 11px）。
+
+公共类：`.btn`（含 `.primary/.ghost/.danger/.sm/.block`）、`.icon-btn`、`.input/.select/.textarea`、
+`.field`、`.tag`（含 `.ok/.warn/.danger/.info`）、`.dot`、`.card`、`.mini`、`.seg`、`.chip`、
+`.banner`、`.overlay/.dialog`、`.empty`、`.skeleton`、`.spinner`。
+
+布局断点（`composables/useViewport.ts`）：
+
+| 断点 | 行为 |
+|------|------|
+| `< 1400px` | 侧栏默认折叠成 56px 图标条 |
+| `< 1100px` | 右栏与工具抽屉改浮层（带遮罩），顶栏出现「面板」开关 |
 
 ### API 方法
 
@@ -189,9 +177,9 @@ server: {
 
 | 层 | 目录 | 职责 |
 |---|------|------|
-| 业务模块 | `modules/` | 功能内聚：pages + index.ts |
-| 共享层 | `shared/` | 跨模块共享：组件、composables、全局 stores |
+| 业务模块 | `modules/` | 功能内聚：pages + components + stores + composables + lib |
 | API 层 | `api/` | HTTP 客户端，按后端分离 |
+| 样式 | `styles/` | 设计 token + 公共控件类 |
 | 路由 | `router/` | Vue Router 配置 |
 
 ## 依赖方向规则
@@ -199,19 +187,13 @@ server: {
 ```mermaid
 graph LR
     M[modules] -->|可引用| A[api]
-    M -->|可引用| S[shared]
-    S -.->|禁止| M
-    S -.->|禁止| A
     M1[module A] -.->|禁止| M2[module B]
 ```
 
 | 规则 | 说明 |
 |------|------|
-| modules → api | ✅ 通过 composables 调用 api 封装函数 |
-| modules → shared | ✅ 引用共享组件、composables、全局 stores |
+| modules → api | ✅ 只能通过 `api/` 封装函数 |
 | modules → modules | ❌ 禁止互相引用 |
-| shared → modules | ❌ 保持纯净 |
-| shared → api | ❌ 保持纯净 |
 | 直接使用 Axios | ❌ 必须通过 api 层封装函数 |
 
 ## API 分离
@@ -253,7 +235,6 @@ flowchart TD
     A[1. 创建模块目录结构] --> B[2. 编写页面组件]
     B --> C[3. 创建 composables 调用 API]
     C --> D[4. 添加路由]
-    D --> E[5. 如需全局状态 → shared/stores]
 
     style A fill:#e3f2fd
     style B fill:#e3f2fd
@@ -302,9 +283,10 @@ export function useFeature() {
 { path: 'new-feature', component: () => import('@/modules/new-feature/pages/ListPage.vue') }
 ```
 
-### Step 5 — 如需全局状态 → shared/stores
+### Step 5 — 状态放哪
 
-仅当状态需跨模块共享时，放入 `shared/stores/`。模块内部状态直接在模块目录内管理。
+模块内部状态放模块自己的 `stores/`（参考 `workspace/stores`）。只有被 2 个以上模块
+共用的才考虑新建 `src/shared/`，目前没有这一层。
 
 模块 index.ts 统一导出：
 

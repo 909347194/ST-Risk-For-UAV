@@ -1,11 +1,13 @@
 """② 无人机任务适配评估模块"""
 
+from src.domain.capabilities import mismatches
 from src.domain.models import UAV, Task, AdaptabilityResult
 from src.utils.utils import distance
 
 
 def evaluate(uav: UAV, task: Task, min_battery_reserve: float = 0.2) -> AdaptabilityResult:
-    reasons: list[str] = []
+    reasons = mismatches(uav, task)
+    capability_ok = not reasons
     scores: list[float] = []
 
     payload_ok = uav.max_payload >= task.payload_weight
@@ -37,17 +39,17 @@ def evaluate(uav: UAV, task: Task, min_battery_reserve: float = 0.2) -> Adaptabi
             reasons.append(f"时间不足: 预估 {flight_time:.1f}s, 限制 {task.time_limit}s")
     scores.append(1.0 if time_ok else 0.0)
 
-    capable = payload_ok and battery_ok and range_ok and time_ok
+    capable = capability_ok and payload_ok and battery_ok and range_ok and time_ok
     return AdaptabilityResult(
         uav_id=uav.id, task_id=task.id, capable=capable,
-        payload_ok=payload_ok, battery_ok=battery_ok,
+        capability_ok=capability_ok, payload_ok=payload_ok, battery_ok=battery_ok,
         range_ok=range_ok, time_ok=time_ok,
-        score=round(sum(scores) / len(scores), 4) if scores else 0.0,
+        score=round(sum(scores) / len(scores), 4) if capability_ok and scores else 0.0,
         reasons=reasons,
     )
 
 
 def evaluate_all(uavs: list[UAV], task: Task, min_battery_reserve: float = 0.2) -> list[AdaptabilityResult]:
     results = [evaluate(u, task, min_battery_reserve) for u in uavs]
-    results.sort(key=lambda r: r.score, reverse=True)
+    results.sort(key=lambda r: (r.capable, r.score), reverse=True)
     return results

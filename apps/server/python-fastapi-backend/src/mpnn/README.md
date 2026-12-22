@@ -1,146 +1,93 @@
-# 成本感知 MPNN — 多无人机/多任务适配性评估
+# 无人机与任务匹配 · 成本感知 MPNN v3
 
-> 研究主线：把"无人机能不能做 + 做了要付多大代价"统一建模，再交给约束优化求全局分配。
-> 本目录当前是**可运行的框架骨架**：链路贯通、契约锁定、指标与消融位留好，
-> 但模型尚未训练，数值结论一律不成立。
+本分支提供单轮一对一分配。接口输出为规划建议，仿真成功概率未经实飞校准。默认的普通分配算法仍为 hungarian。
 
-## 1. 数据流
+## 使用
 
-```
-UAV/Task (领域对象)
-   │  features/      → 定长向量（schema 冻结在此）
-   │  graph/         → 成本矩阵 + 二部图（全连接候选边）
-   │  feasibility/   → 硬约束掩码（载荷/电量/时限/航程/状态）
-   │  inference/     → 适配度矩阵 S、成功概率 p̂、净效益 U
-   │  assignment/    → 匈牙利/贪心求可行全局分配
-   ▼
-TaskAllocation[] + unassigned_tasks
-```
+工作台 → 工具 → 适配 → 任务适配评估，选择成本感知 MPNN 或规则评估。机队窗口填写每架无人机的实际设备，适配窗口填写任务最低要求。在同一批量请求中，所有候选机参与一张图。推荐机为可行集合中得分最高者，负净效益也可能入选。旧 /api/v1/mpnn 路由仅作兼容，不单列业务模块。
 
-设计上刻意区分三个概念，**不允许混用**：
+从 apps/server/python-fastapi-backend 启动现有 FastAPI 服务。默认读取 src/mpnn/model_v3.npz，使用 NumPy CPU 推理。无须安装 Torch。设置 UAV_MPNN_ENGINE=heuristic 可切回基线，auto 在权重不可用时回落基线，mpnn 加载失败会报错。设置 UAV_MPNN_MODEL_PATH 可改用其他 v3 权重，.pt 需要 PyTorch。更换同路径权重后重启进程或 POST /api/v1/adaptability/cache/reset。
 
-| 概念 | 含义 | 取值 |
+| 接口 | 用途 |
+|---|---|
+| GET /api/v1/adaptability/model | 验证 engine 为 cost-aware-mpnn 且 available 为 true |
+| POST /api/v1/tasks/allocate | 传入以下示例。可选 mpnn_hungarian 或 mpnn_greedy |
+| POST /api/v1/adaptability/score-matrix | 同样的 uavs 和 tasks，去掉 algorithm，添加 include_pairs=true 获取配对明细 |
+| POST /api/v1/adaptability/batch | 传入 uavs、task、engine（mpnn 或 rule）及 min_battery_reserve |
+| POST /api/v1/adaptability/evaluate | 传入单个 uav 和 task。仅按 taskId 查询依赖进程内登记缓存 |
+
+~~~json
+{
+  "algorithm": "mpnn_hungarian",
+  "uavs": [{"id":"U1","position":{"x":0,"y":0},"speed":15,"battery":300,"max_payload":2,"airframe_model":"Rescue","sensors":{"thermal_width_px":640,"rtk":true}}],
+  "tasks": [{"id":"T1","position":{"x":350,"y":210},"payload_weight":1,"priority":"high","time_limit":300,"allowed_models":["Rescue"],"required_sensors":{"thermal_width_px":320,"rtk":true}}]
+}
+~~~
+
+直接请求 Python 时使用同一局部米制坐标系，速度 m/s，电量 Wh，载荷 kg，时限秒。Node 的 assign_tasks 支持指定 algorithm，按唯一 ID 读取 PostGIS 的 idle 无人机和 pending 任务。工作台在前端按空域模型原点将经纬度换算成局部米制。Node 直接读取 PostGIS 的 X、Y、Z，缺少高度时按 0 处理。若库中电量表示百分比，需要先换算成 Wh。
+
+## 机型与传感器
+
+工作台使用 Alembic 管理的共享库时，在 Python 后端确认 UAV_DATABASE_URL 后运行 alembic upgrade head（版本 d63c2ac40d91）。仅采用独立 Drizzle 基线的库才使用以下方式。Node 的 Drizzle 迁移文件为 drizzle/0001_sensor_capabilities.sql。部署前在 node-backend 目录确认 DATABASE_URL 指向目标库，已有 0000 迁移记录的库使用 pnpm db:migrate。已手动建表且无 Drizzle 记录的库需先核对基线，避免重复建表。Python SQLAlchemy 共享同一组新增列，无须重复迁移。
+
+| 表 | 数据库及 Python 参数 | Drizzle 属性 | 默认 |
+|---|---|---|---|
+| uavs | airframe_model | airframeModel | null |
+| uavs | sensors | sensors | {} |
+| tasks | allowed_models | allowedModels | [] |
+| tasks | required_sensors | requiredSensors | {} |
+
+机型名由业务方定义，区分大小写。空名单允许所有机型，非空名单要求命中其中一种，未知机型不通过。机型名称不自动赋予传感器，按本架实际挂载填写。设备和需求共用以下字段，所有要求必须同时满足。省略的数值按 0、RTK 按 false 处理。未知传感器键会返回 422。
+
+| 属性 | 量纲 | 比较 |
 |---|---|---|
-| `adaptability` | 归一化适配度 | [0,1] |
-| `utility` | 扣完成本的净效益 | 可负 |
-| `estimated_cost` | 综合代价（对 Node 汇报的字段） | ≥0 |
+| rgb_mp | 可见光百万像素 | ≥ 最低值 |
+| thermal_width_px | 热成像水平像素数 | ≥ 最低值 |
+| lidar_points_per_s | 激光雷达点/秒 | ≥ 最低值 |
+| multispectral_bands | 多光谱波段数 | ≥ 最低值 |
+| rtk | 是否支持 RTK | 要求 true 时必须具备 |
 
-一个"能完成但亏本"的匹配：`adaptability` 可能 0.84，`utility` 为负，`feasible` 仍为 true。
-把它直接压成一个"适配性分数"是这类研究最常见的论证漏洞。
+所有分配器都执行能力过滤。普通 hungarian 和 auction 仍按原距离策略评分，不具备 MPNN 的完整资源复查。单对 result.capability_ok 和矩阵 pairs[].capability_ok 表示能力达标。MODEL_NOT_ALLOWED 代表机型不符，SENSOR_INSUFFICIENT_ 加字段大写名表示具体设备不足。
 
-## 2. 目录职责
+数值型传感器余量取各项 实际值/要求值 − 1 的最小值，最高为 1，没有数值要求时为 1。RTK 和机型只作硬约束。神经网络学习合格配对的性能差异，机型名称不作为类别输入。旧数据无传感器信息时只能满足无对应要求的任务。
 
-| 目录 | 职责 | 依赖 torch |
-|---|---|---|
-| `features/` | 特征 schema（版本化 + 指纹）、编码器 | 否 |
-| `graph/` | 成本模型（Protocol，可替换）、二部图组装 | 否 |
-| `feasibility/` | 硬约束掩码，产出可读原因码 | 否 |
-| `model/` | 成本门控消息传递、多任务头、多任务损失 | **是** |
-| `inference/` | 引擎（heuristic 基线 / mpnn）、装配与缓存 | 否（mpnn 引擎延迟导入） |
-| `assignment/` | 匈牙利（自实现，附暴力枚举等价测试）、贪心 | 否 |
-| `training/` | 仿真场景、标签、数据集、训练循环、指标 | 部分 |
-| `pipeline.py` | 唯一对外编排入口 | 否 |
-| `compat.py` | Node 只传 ID 时的任务登记垫片 | 否 |
+## 模型与决策
 
-## 3. 三个关键设计决策
+- 二部图含 17 维无人机、14 维任务和 10 维配对特征。图构建时屏蔽绝对坐标，保留相对距离。包括载荷占比、传感器余量、机型许可标记，成本向量采用归一化能耗、时间、风险及能力缺口。
+- 两层消息传递，隐藏宽度 32。每条可行边的门控为 sigmoid(MLP(端点嵌入, 成本) − 成本之和)。双向按可行邻居数取均值，残差更新和层归一化。不可行边不参与聚合或损失。
+- 成功概率和风险用 sigmoid，能耗与时间在物理估计基础上预测 ±50% 的乘性修正。损失为软标签逐边 BCE 和三项 Huber 之和。
+- 先按状态、载荷、往返航程、可用电量和时限筛选，再取物理估计和网络预测的较大能耗、较长耗时复查。默认预留 20% 电量，基础能耗 0.1 Wh/m。未接入实际航线、气象或外部风险栅格。
+- 净效益 = 优先级价值 × 成功概率 − 0.35 × 能耗/100 − 0.25 × 耗时/600 − 0.20 × 风险 − 0.20 × 能力缺口。可行边适配度为 sigmoid(2 × 净效益)。不可行边分数归零。现有匈牙利求解器优先最大化可行分配数，再最大化净效益，允许负效益任务。适配度 0.5 是展示阈值，不是强制拒单线。
 
-**① 成本参与消息传递，而非只在输出端减惩罚**
+## 训练和复现
 
-```python
-gate = sigmoid(f(h_i, h_j, e_ij) − λᵀ c̃_ij)     # λ ≥ 0
-message = gate * φ(h_i, h_j, e_ij)
-```
+后端目录下执行。单环境复现需要项目依赖和 PyTorch。此次训练由后端环境生成 NPZ，独立的 PyTorch 2.7.1 环境读取相同张量，CPU 单线程，随机种子 42，单图训练。128 张验证图上 NumPy 和 PyTorch 四个归一化输出最大绝对差小于 0.000001。
 
-`UAV_MPNN_*` 不需要改代码就能做消融 —— `CostAwareMPNN(ablation=...)` 支持
-`full`（方案 B）/ `output_only`（方案 A）/ `no_cost`（普通 MPNN）/ `no_gate`。
-这正是论文"提升到底来自哪里"那个消融实验所需的开关。
+~~~sh
+python -m src.mpnn.training.snapshot
+python -m src.mpnn.training.trainer --epochs 16 --train-size 1280 --val-size 128 --out artifacts/v3/mpnn.pt
+python -m src.mpnn.training.export artifacts/v3/mpnn.pt src/mpnn/model_v3.npz
+python -m src.mpnn.training.evaluate > artifacts/v3/evaluation.json
+python -m pytest -q
+~~~
 
-**② 模型只给分，约束与全局最优交给求解器**
+模拟机型 Scout、Rescue、Survey、Agro 分别以可见光、热成像、激光雷达、多光谱为主，允许挂载变化。任务随机指定传感器组合，10% 额外限定机型。每对模拟 96 次执行，风扰动标准差 0.12，能耗倍率为 1 + 0.30 × 载荷占比² + 扰动，时间倍率为 1 + 0.08 × 载荷占比 + 0.8 × 扰动，下限 0.5。传感器采集失败概率设为 0.25 × (1 − 截断到 [0,1] 的余量)²。电量、时限及采集均达标的比例乘以 (1 − 0.25 × 修正风险) 得到成功概率标签。以上参数均为模拟假设。
 
-每架 UAV 各自挑最高分就是局部贪心。硬约束在模型之外独立成立，
-所以模型输出再高也不会让超载/超航程的匹配变成可行。
+artifacts/v3/train.npz 和 validation.npz 分别包含 1280 张常规图与 128 张高密度图，种子 0–1279 与 10000–10127。sizes 各行是无人机数、任务数，节点按图拼接，边和标签在图内按无人机优先顺序展开。训练集 39197 个配对中 10031 个通过初筛，验证集 13364 个配对中 3008 个通过初筛。history.json 记录 16 轮损失，第 15 轮验证损失最低，为 0.319008。
 
-**③ 默认引擎不依赖 torch**
+## 测试结果
 
-`heuristic-baseline` 用同一目标函数算分，作用有三：Node 今天就能联调；
-torch/checkpoint 缺失时服务不整体挂掉；它本身就是论文的对照组下界。
+artifacts/v3/test.jsonl 按行保存场景、原始 API 对象和目标矩阵。每类 128 图，起始种子依次为 20000、21000、22000、23000。evaluate 按相同种子重建，标签扰动种子另加 1000000。下表 MAE 仅统计有机型或传感器要求且初筛可行的配对，基线为同一硬约束下的启发式评分。
 
-## 4. 与 Node 的接口对齐
+| 场景 | 基线 MAE | MPNN MAE | 复查后派单数 |
+|---|---:|---:|---:|
+| 常规 | 0.1664 | 0.0268 | 358 |
+| 高密度 | 0.1521 | 0.0234 | 671 |
+| 低电量 | 0.1986 | 0.0480 | 241 |
+| 大范围 | 0.1772 | 0.0300 | 982 |
 
-| Node 调用 | 路径 | 现状 |
-|---|---|---|
-| `allocateTasks()` | `POST /api/v1/tasks/allocate` | 契约不变；新增 `algorithm: mpnn_hungarian / mpnn_greedy` |
-| `evaluateAdaptability()` | `POST /api/v1/adaptability/evaluate` | **已修正**：接受 `{uavId, taskId}`，响应顶层给出 `adaptable/score/reasons` |
-| `assessRisk()` | `POST /api/v1/risk/assess` | 未改动（本分支范围外） |
-| `planPath()` | `POST /api/v1/paths/plan` | 未改动（本分支范围外） |
-| `health()` | `GET /api/v1/health` | 未改动 |
+90216 对中 38225 对存在机型或传感器不符，可能同时违反其他约束。7134 对通过初筛，含 4149 对带能力要求的配对。全体初筛可行配对 MAE 从 0.1330 降至 0.0226，带要求子集从 0.1649 降至 0.0275。同一初筛集合下各派 2387 单，仿真效益由 93.73 增至 111.34。启用资源复查后派出 2252 单，逐条验证没有违反能力要求。大范围场景复查后总效益仍为 −117.96，受优先最大化派单数的策略影响。该对比没有隔离单个特征贡献，也没有验证真实设备性能。
 
-新增端点（只增不改，Node 不调用也不受影响）：`/mpnn/score-matrix`、`/mpnn/model`、
-`/mpnn/cache/reset`。
+## 联调记录
 
-### ⚠️ 关于 `{uavId, taskId}` 的兼容垫片
-
-Node 目前只发 ID，但特征工程需要完整的 UAV/Task 对象。处理方式：
-
-1. `/tasks/allocate` 收到完整对象时，顺手登记进进程内 LRU；
-2. 之后只带 `taskId` 的评估请求可从登记表解析；
-3. 解析不到 → `422` + `{"code": "TASK_PAYLOAD_REQUIRED"}`，并提示传 `task` 对象。
-
-这是**兼容垫片而非设计目标**：进程重启失效、多 worker 各一份。
-建议 Node 后续在请求里直接带 `uav` / `task` 完整对象（契约中已声明为可选字段）。
-
-## 5. 运行
-
-```bash
-# 默认：heuristic 基线，无需 torch
-uv run dev
-
-# 训练（需 torch）
-uv sync --extra mpnn
-python -m src.mpnn.training.trainer --epochs 20 --train-size 512 --out artifacts/mpnn.pt
-
-# 启用模型（先跑自检确认加载成功）
-UAV_MPNN_ENGINE=mpnn UAV_MPNN_MODEL_PATH=artifacts/mpnn.pt uv run dev
-curl http://localhost:8000/api/v1/mpnn/model
-```
-
-| 环境变量 | 默认 | 说明 |
-|---|---|---|
-| `UAV_MPNN_ENGINE` | `heuristic` | `heuristic` / `mpnn` / `auto` |
-| `UAV_MPNN_MODEL_PATH` | — | checkpoint 路径，`mpnn`/`auto` 必填 |
-| `UAV_MPNN_DEVICE` | `cpu` | torch device |
-| `UAV_MPNN_HIDDEN_DIM` / `UAV_MPNN_LAYERS` | `64` / `3` | 网络规模 |
-| `UAV_MPNN_ENERGY_PER_METER_WH` | `0.1` | 每米能耗（物理成本模型） |
-| `UAV_MPNN_MIN_BATTERY_RESERVE` | `0.2` | 强制保留电量比例 |
-| `UAV_ADAPTABILITY_ENGINE` | `mpnn` | `/adaptability/evaluate` 默认引擎，`rule` 可切回旧规则法 |
-
-## 6. 骨架明确留空的点（研究待办）
-
-按优先级：
-
-1. **模型未训练**：`model/` 的结构与形状已通，`CostAwareMessagePassing` 目前是
-   最简 gated 形式（`f_θ` 为 MLP），需要替换成研究设计的成本条件化单元并做消融验证。
-2. **无图批处理**：`Dataset` 现按 `batch_size=1` 喂单图。性能提升主要来自把多张
-   小图拼成一张不连通大图（见 `training/dataset.py` 的 `TODO(batch)`）。
-3. **边是全连接**：`n×m` 全建边，规模上去会先炸显存。需要 kNN / 距离阈值剪枝。
-4. **成本模型是解析基线**：`PhysicalCostModel` 只保证量纲与单调性。要接真实航迹，
-   实现一个 `PathAwareCostModel`（调 `/paths/plan`）替换即可，接口已按 Protocol 定义。
-5. **风险未接风险评估模块**：`estimate(..., risk_override=...)` 已留注入口，
-   应把 `/risk/assess` 的结果作为 `R_ij` 传入，而不是自算一个近似值。
-6. **标签来源单一**：`PhysicalLabeler` 只用物理模型生成标签。论文需要换成
-   仿真执行结果 / 历史任务记录 / 专家评分，并做跨分布（`profile`）验证。
-7. **校准缺失**：成功概率尚未做概率校准（`training/metrics.py` 里有 Brier/AUC，
-   但没接校准流程），不能把输出直接当"任务成功概率"对外承诺。
-8. **解释性只有原因码**：当前能说明"为什么不可行"，还不能说明"为什么分数高"。
-   可考虑边级注意力权重导出（`embedding` 已从网络返回）。
-
-## 7. 测试
-
-```bash
-uv run test                                     # 全量
-pytest tests/test_mpnn_framework.py -v          # 本模块
-```
-
-覆盖：特征维度/schema 指纹稳定、图与掩码形状、匈牙利与暴力枚举等价、
-端到端分配（含"无解不算错误"）、Node camelCase 契约、指标正确性、仿真可复现。
-网络前向测试在未装 torch 时自动 skip。
+在隔离 PostgreSQL 18 + PostGIS 库中先执行 0000、插入旧格式记录、再执行 0001，核对旧记录的设备和需求均为空。加入 Rescue 机型 U2，配备 640 像素热成像和 RTK。任务 T 要求 Rescue、热成像宽度至少 320 和 RTK。Node 注册的 allocation.assign Worker 经 Drizzle 加载 U1 和 U2，调用 FastAPI 的 mpnn_hungarian，返回 U2 → T。测试实例已停止，未修改业务库。升级业务服务前须先应用 0001 迁移。

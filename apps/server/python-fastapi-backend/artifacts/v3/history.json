@@ -1,0 +1,95 @@
+{
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.4889936524792574,
+      "val_loss": 0.3373556153383106
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.4389066662697587,
+      "val_loss": 0.3254991091089323
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.42678458798327484,
+      "val_loss": 0.32346280582714826
+    },
+    {
+      "epoch": 4,
+      "train_loss": 0.4215870960484608,
+      "val_loss": 0.3225874776253477
+    },
+    {
+      "epoch": 5,
+      "train_loss": 0.42047398008580783,
+      "val_loss": 0.3212894903263077
+    },
+    {
+      "epoch": 6,
+      "train_loss": 0.41999603207368635,
+      "val_loss": 0.3220625859685242
+    },
+    {
+      "epoch": 7,
+      "train_loss": 0.4185105529730208,
+      "val_loss": 0.3221081669908017
+    },
+    {
+      "epoch": 8,
+      "train_loss": 0.41749935784609987,
+      "val_loss": 0.3202347685582936
+    },
+    {
+      "epoch": 9,
+      "train_loss": 0.41773149664950326,
+      "val_loss": 0.3201265934621915
+    },
+    {
+      "epoch": 10,
+      "train_loss": 0.41680024210363625,
+      "val_loss": 0.3199839146109298
+    },
+    {
+      "epoch": 11,
+      "train_loss": 0.41674990527099,
+      "val_loss": 0.31999252003151923
+    },
+    {
+      "epoch": 12,
+      "train_loss": 0.4169248980586417,
+      "val_loss": 0.3192080183653161
+    },
+    {
+      "epoch": 13,
+      "train_loss": 0.41616226996993644,
+      "val_loss": 0.3193512598518282
+    },
+    {
+      "epoch": 14,
+      "train_loss": 0.41595840552472507,
+      "val_loss": 0.3194533941568807
+    },
+    {
+      "epoch": 15,
+      "train_loss": 0.4161548345146002,
+      "val_loss": 0.31900817912537605
+    },
+    {
+      "epoch": 16,
+      "train_loss": 0.4154120498336852,
+      "val_loss": 0.31996751739643514
+    }
+  ],
+  "seed": 42,
+  "feature_schema": "uav-task-bipartite-v3",
+  "feature_schema_hash": "72aebbe5fbcc34f7",
+  "train_config": {
+    "epochs": 16,
+    "lr": 0.001,
+    "train_size": 1280,
+    "profile": "default",
+    "val_size": 128,
+    "val_profile": "dense"
+  }
+}

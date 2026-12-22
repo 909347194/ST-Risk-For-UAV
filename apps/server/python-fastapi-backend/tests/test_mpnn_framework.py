@@ -233,10 +233,10 @@ def test_node_allocate_payload_with_mpnn_algorithm(client: TestClient) -> None:
 
     assert resp.status_code == 200
     data = resp.json()
-    assert set(data) == {"allocations", "unassigned_tasks", "algorithm_used"}
+    assert {"allocations", "unassigned_tasks", "algorithm_used", "sorties"} <= set(data)
     assert data["algorithm_used"] == "mpnn_hungarian"
     for item in data["allocations"]:
-        assert set(item) == {"uav_id", "task_id", "estimated_cost"}
+        assert {"uav_id", "task_id", "estimated_cost"} <= set(item)
         assert item["estimated_cost"] >= 0
 
 
@@ -361,3 +361,42 @@ def test_network_forward_shapes() -> None:
     assert out["success_prob"].shape == (3, 4)
     assert out["energy_norm"].shape == (3, 4)
     assert bool((out["energy_norm"] >= 0).all())
+
+
+def test_bundled_model_and_cost_consistency(client: TestClient, monkeypatch) -> None:
+    monkeypatch.delenv("UAV_MPNN_ENGINE", raising=False)
+    monkeypatch.delenv("UAV_MPNN_MODEL_PATH", raising=False)
+    data = client.post(
+        "/api/v1/mpnn/score-matrix", json={**NODE_ALLOCATE_BODY, "include_pairs": True}
+    ).json()
+    assert data["engine"] == "cost-aware-mpnn"
+    assert len(data["assignments"]) == 2
+    for a in data["assignments"]:
+        pair = next(p for p in data["pairs"]
+                    if p["uav_id"] == a["uav_id"] and p["task_id"] == a["task_id"])
+        expected = 0.35 * pair["energy_wh"] / 100 + 0.25 * pair["duration_s"] / 600
+        expected += 0.2 * (pair["risk"] + pair["capability_gap"])
+        assert a["cost"] == pytest.approx(expected, abs=5e-6)
+
+
+def test_predicted_energy_guard_and_masked_messages() -> None:
+    pipe = MPNNPipeline(MPNNConfig())
+    uavs = [make_uav("u", max_payload=2, battery=250)]
+    tasks = [make_task("heavy", 950, 0, payload_weight=2)]
+    graph, pred = pipe.score(uavs, tasks)
+    assert graph.costs.energy_wh[0, 0] < 200 < pred.energy_wh[0, 0]
+    assert not graph.feasible[0, 0]
+    assert not pipe.plan_from(graph, pred).assignments
+    _, extra = pipe.score(uavs, [*tasks, make_task("overload", payload_weight=9)])
+    assert extra.success_prob[0, 0] == pytest.approx(pred.success_prob[0, 0], abs=1e-6)
+
+
+def test_weights_are_request_local() -> None:
+    from src.mpnn import PipelineOptions
+
+    cfg = MPNNConfig()
+    uavs, tasks = [make_uav("u")], [make_task("t")]
+    original = MPNNPipeline(cfg).score(uavs, tasks)[1].utility
+    opts = PipelineOptions.from_params({"weights": {"energy": 0}})
+    assert MPNNPipeline(cfg, options=opts).score(uavs, tasks)[1].utility > original
+    assert cfg.weights.energy == 0.35

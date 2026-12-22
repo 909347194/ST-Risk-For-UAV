@@ -51,7 +51,7 @@ class MultiTaskLoss(nn.Module):
             return (loss * weights).sum() / denom
 
         l_success = _reduce(
-            F.binary_cross_entropy(outputs["success_prob"].clamp(1e-6, 1 - 1e-6), targets["success"])
+            F.binary_cross_entropy(outputs["success_prob"].clamp(1e-6, 1 - 1e-6), targets["success"], reduction="none")
         )
         l_energy = _reduce(self.huber(outputs["energy_norm"], targets["energy_norm"]))
         l_duration = _reduce(self.huber(outputs["duration_norm"], targets["duration_norm"]))
