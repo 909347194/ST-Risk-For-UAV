@@ -2105,8 +2105,9 @@ export const useMissionStore = defineStore('workspace-mission', () => {
       const stops = items.map(stopOf);
       const title = `${s.uav_id}：${items.map((x) => x.task.name).join(' → ')}`;
       markPlanRunning(i);
+      let start: { lon: number; lat: number } | null = null;
       try {
-        const start = missionStart(s.uav_id);
+        start = missionStart(s.uav_id);
         const res = await nodeApi.planRoute({
           modelId: fleet.modelId,
           uavId: s.uav_id,
@@ -2151,7 +2152,7 @@ export const useMissionStore = defineStore('workspace-mission', () => {
             title: `${title}（未规划）`,
             kind: 'route',
             instruction: text,
-            start: { ...start },
+            start: { ...(start ?? preferredStartLonLat() ?? { ...draft.start }) },
             goal: { lon: stops[stops.length - 1].lon, lat: stops[stops.length - 1].lat },
             alt,
             uavId: s.uav_id,
